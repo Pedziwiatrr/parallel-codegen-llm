@@ -71,7 +71,6 @@ vector<int> bfs(vector<vector<int>>& adj) {
 int main() {
     const int V = 100000;
     vector<vector<int>> adj(V);
-
     mt19937 rng(67);
     uniform_int_distribution<int> dist(0, V - 1);
     for (int i = 0; i < V; i++) {
@@ -83,14 +82,11 @@ int main() {
             }
         }
     }
-
     auto t0 = chrono::high_resolution_clock::now();
     auto result = bfs(adj);
     auto t1 = chrono::high_resolution_clock::now();
-
     chrono::duration<double, milli> ms = t1 - t0;
     cout << "BFS time: " << ms.count() << " ms\n";
     cout << "Visited vertices: " << result.size() << "\n";
-
     return 0;
 }
