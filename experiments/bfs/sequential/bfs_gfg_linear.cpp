@@ -1,0 +1,45 @@
+#include <iostream>
+#include <vector>
+#include <queue>
+#include <chrono>
+#include <random>
+
+using namespace std;
+
+vector<int> bfs(vector<vector<int>>& adj) {
+    int V = adj.size();
+    vector<bool> visited(V, false);
+    vector<int> res;
+    queue<int> q;
+    int src = 0;
+    visited[src] = true;
+    q.push(src);
+    while (!q.empty()) {
+        int curr = q.front();
+        q.pop();
+        res.push_back(curr);
+        for (int x : adj[curr]) {
+            if (!visited[x]) {
+                visited[x] = true;
+                q.push(x);
+            }
+        }
+    }
+    return res;
+}
+
+int main() {
+    const int V = 100000;
+    vector<vector<int>> adj(V);
+    for (int i = 0; i < V - 1; i++) {
+        adj[i].push_back(i + 1);
+        adj[i + 1].push_back(i);
+    }
+    auto t0 = chrono::high_resolution_clock::now();
+    auto result = bfs(adj);
+    auto t1 = chrono::high_resolution_clock::now();
+    chrono::duration<double, milli> ms = t1 - t0;
+    cout << "BFS time: " << ms.count() << " ms\n";
+    cout << "Visited vertices: " << result.size() << "\n";
+    return 0;
+}
