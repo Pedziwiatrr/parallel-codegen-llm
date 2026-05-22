@@ -1,0 +1,236 @@
+import json
+import os
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google import genai
+
+SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
+INPUTS_DIR = Path("experiments/bfs/inputs")
+RUNS_DIR = Path("runs")
+INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
+MAX_ITERATIONS = 5
+TIMEOUT_S = 120
+TMP_DIR = Path("/tmp/pgllm")
+
+
+def call_gemini(prompt: str) -> str:
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    response = client.models.generate_content(
+        model="gemini-2.5-pro",
+        contents=prompt,
+    )
+    return response.text
+
+
+def extract_cpp(text: str) -> str:
+    start = text.find("```cpp")
+    if start == -1:
+        return text
+    start += len("```cpp")
+    end = text.find("```", start)
+    if end == -1:
+        return text[start:].strip()
+    return text[start:end].strip()
+
+
+def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, str]:
+    flags = ["-std=c++17", "-O2", "-pthread"]
+    if tsan:
+        flags += ["-g", "-fsanitize=thread"]
+    result = subprocess.run(
+        ["g++"] + flags + [str(source_path), "-o", str(out_path)],
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0, result.stderr
+
+
+def run_binary(binary: Path, input_file: Path, timeout_s: int) -> tuple[str, str, float, bool]:
+    try:
+        with open(input_file) as f:
+            t0 = time.perf_counter()
+            result = subprocess.run(
+                [str(binary)],
+                stdin=f,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        duration_ms = (time.perf_counter() - t0) * 1000
+        return result.stdout, result.stderr, duration_ms, False
+    except subprocess.TimeoutExpired:
+        return "", "", float(timeout_s * 1000), True
+
+
+def evaluate(parallel_cpp_source: str, sequential_binary: Path, inputs: list[Path]) -> dict:
+    TMP_DIR.mkdir(exist_ok=True)
+    parallel_src = TMP_DIR / "parallel.cpp"
+    parallel_src.write_text(parallel_cpp_source)
+
+    parallel_tsan = TMP_DIR / "parallel_tsan"
+    parallel_bin = TMP_DIR / "parallel"
+
+    compile_ok_tsan, compile_stderr_tsan = compile_cpp(parallel_src, parallel_tsan, tsan=True)
+    compile_ok_bin, compile_stderr_bin = compile_cpp(parallel_src, parallel_bin, tsan=False)
+    compile_ok = compile_ok_tsan and compile_ok_bin
+    compile_stderr = compile_stderr_tsan or compile_stderr_bin
+
+    results = {}
+    for inp in inputs:
+        name = inp.name
+        seq_stdout, _, seq_ms, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
+
+        entry: dict = {
+            "compile_ok": compile_ok,
+            "compile_stderr": compile_stderr,
+            "tsan_clean": False,
+            "tsan_stderr": "",
+            "output_matches": False,
+            "parallel_ms": None,
+            "sequential_ms": seq_ms,
+        }
+
+        if compile_ok_tsan:
+            _, tsan_stderr, _, timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
+            entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not timed_out
+            entry["tsan_stderr"] = tsan_stderr
+
+        if compile_ok_bin:
+            par_stdout, _, par_ms, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+            entry["output_matches"] = (
+                sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
+            )
+            entry["parallel_ms"] = par_ms
+
+        results[name] = entry
+
+    return results
+
+
+def build_initial_prompt(sequential_code: str) -> str:
+    return f"""You are an expert C++ programmer. Parallelize the following BFS implementation using std::thread.
+
+Requirements:
+- The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
+- The program must print visited vertices in BFS order, one per line, identical to the sequential version.
+- Use std::thread for parallelism. No OpenMP, no TBB.
+- The output must be deterministic and identical to the sequential output for any given graph.
+- Return a single ```cpp code block with the complete program, no explanation.
+
+Sequential implementation:
+```cpp
+{sequential_code}
+```"""
+
+
+def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation: dict) -> str:
+    lines = []
+    for name, r in evaluation.items():
+        lines.append(f"Input: {name}")
+        if not r["compile_ok"]:
+            lines.append(f"  Compile error:\n{r['compile_stderr']}")
+        else:
+            lines.append(f"  TSan clean: {r['tsan_clean']}")
+            if not r["tsan_clean"] and r["tsan_stderr"]:
+                lines.append(f"  TSan output:\n{r['tsan_stderr'][:2000]}")
+            lines.append(f"  Output matches sequential: {r['output_matches']}")
+            if r["parallel_ms"] is not None:
+                lines.append(f"  Parallel: {r['parallel_ms']:.1f} ms, Sequential: {r['sequential_ms']:.1f} ms")
+                if r["parallel_ms"] > r["sequential_ms"]:
+                    lines.append("  WARNING: parallel is slower than sequential")
+    feedback = "\n".join(lines)
+
+    return f"""The following parallel BFS implementation has issues that need to be fixed.
+
+Evaluation results:
+{feedback}
+
+Requirements:
+- Read from stdin: first line "N M", then M lines "u v" (undirected edges).
+- Print visited vertices in BFS order, one per line, identical to the sequential version.
+- Use std::thread for parallelism. No OpenMP, no TBB.
+- Output must be deterministic and match sequential exactly.
+- Return a single ```cpp code block with the complete program, no explanation.
+
+Sequential reference:
+```cpp
+{sequential_code}
+```
+
+Previous parallel attempt (fix this):
+```cpp
+{previous_parallel}
+```"""
+
+
+def main() -> None:
+    load_dotenv()
+
+    INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    TMP_DIR.mkdir(exist_ok=True)
+
+    for name in INPUT_FILES:
+        if not (INPUTS_DIR / name).exists():
+            import gen_graphs
+            gen_graphs.main()
+            break
+
+    seq_bin = TMP_DIR / "sequential"
+    ok, stderr = compile_cpp(SEQUENTIAL_CPP, seq_bin, tsan=False)
+    if not ok:
+        print(f"Failed to compile sequential reference: {stderr}")
+        return
+
+    sequential_code = SEQUENTIAL_CPP.read_text()
+    inputs = [INPUTS_DIR / name for name in INPUT_FILES]
+
+    history = []
+    parallel_code = ""
+    prompt = build_initial_prompt(sequential_code)
+
+    for iteration in range(1, MAX_ITERATIONS + 1):
+        print(f"\n=== Iteration {iteration} ===")
+
+        response = call_gemini(prompt)
+        parallel_code = extract_cpp(response)
+        evaluation = evaluate(parallel_code, seq_bin, inputs)
+
+        history.append({
+            "iteration": iteration,
+            "prompt": prompt,
+            "response": response,
+            "evaluation": evaluation,
+        })
+
+        all_ok = all(
+            r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
+            and r["parallel_ms"] is not None and r["parallel_ms"] <= r["sequential_ms"]
+            for r in evaluation.values()
+        )
+
+        for name, r in evaluation.items():
+            ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]) else "FAIL"
+            par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
+            seq_ms = f"{r['sequential_ms']:.0f}ms"
+            print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
+
+        if all_ok:
+            print("All checks passed.")
+            break
+
+        if iteration < MAX_ITERATIONS:
+            prompt = build_refine_prompt(sequential_code, parallel_code, evaluation)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = RUNS_DIR / f"{timestamp}.json"
+    out_path.write_text(json.dumps({"history": history}, indent=2))
+    print(f"\nHistory saved to {out_path}")
+
+
+if __name__ == "__main__":
+    main()
