@@ -15,12 +15,13 @@ INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
 MAX_ITERATIONS = 5
 TIMEOUT_S = 120
 TMP_DIR = Path("/tmp/pgllm")
+MODEL = "gemini-2.5-flash"
 
 
 def call_gemini(prompt: str) -> str:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     response = client.models.generate_content(
-        model="gemini-2.5-pro",
+        model=MODEL,
         contents=prompt,
     )
     return response.text
