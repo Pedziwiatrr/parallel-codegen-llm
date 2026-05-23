@@ -20,11 +20,23 @@ MODEL = "gemini-2.5-flash"
 
 def call_gemini(prompt: str) -> str:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-    )
-    return response.text
+    for attempt in range(5):
+        try:
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+            )
+            return response.text
+        except Exception as e:
+            if attempt == 4:
+                raise
+            code = getattr(e, "status_code", None) or getattr(e, "code", None)
+            if code not in (429, 503):
+                raise
+            wait = 30 * (attempt + 1)
+            print(f"  [{code}] retrying in {wait}s...")
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 def extract_cpp(text: str) -> str:
