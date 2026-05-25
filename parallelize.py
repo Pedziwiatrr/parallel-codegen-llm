@@ -12,7 +12,7 @@ SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
 INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
-MAX_ITERATIONS = 3
+MAX_ITERATIONS = 4
 NUM_TRIALS = 5
 TIMEOUT_S = 120
 TMP_DIR = Path("/tmp/pgllm")
@@ -130,9 +130,8 @@ def build_initial_prompt(sequential_code: str) -> str:
 
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
-- The program must print visited vertices in BFS order, one per line, identical to the sequential version.
+- Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
 - Use std::thread for parallelism. No OpenMP, no TBB.
-- The output must be deterministic and identical to the sequential output for any given graph.
 - Return a single ```cpp code block with the complete program, no explanation.
 
 Sequential implementation:
@@ -165,9 +164,8 @@ Evaluation results:
 
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
-- Print visited vertices in BFS order, one per line, identical to the sequential version.
+- Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
 - Use std::thread for parallelism. No OpenMP, no TBB.
-- Output must be deterministic and match sequential exactly.
 - Return a single ```cpp code block with the complete program, no explanation.
 
 Sequential reference:
