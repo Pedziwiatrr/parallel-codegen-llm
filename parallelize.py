@@ -12,7 +12,8 @@ SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
 INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
-MAX_ITERATIONS = 5
+MAX_ITERATIONS = 3
+NUM_TRIALS = 5
 TIMEOUT_S = 120
 TMP_DIR = Path("/tmp/pgllm")
 MODEL = "gemini-2.5-flash"
@@ -202,47 +203,92 @@ def main() -> None:
     sequential_code = SEQUENTIAL_CPP.read_text()
     inputs = [INPUTS_DIR / name for name in INPUT_FILES]
 
-    history = []
-    parallel_code = ""
-    prompt = build_initial_prompt(sequential_code)
+    all_trials = []
 
-    for iteration in range(1, MAX_ITERATIONS + 1):
-        print(f"\n=== Iteration {iteration} ===")
+    def save_results(label: str = "") -> Path:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        suffix = f"_{label}" if label else ""
+        out_path = RUNS_DIR / f"{timestamp}{suffix}.json"
+        out_path.write_text(json.dumps({
+            "model": MODEL,
+            "num_trials": NUM_TRIALS,
+            "max_iterations": MAX_ITERATIONS,
+            "trials": all_trials,
+        }, indent=2))
+        return out_path
 
-        response = call_gemini(prompt)
-        parallel_code = extract_cpp(response)
-        evaluation = evaluate(parallel_code, seq_bin, inputs)
+    for trial in range(1, NUM_TRIALS + 1):
+        print(f"\n{'='*50}")
+        print(f"TRIAL {trial}/{NUM_TRIALS}")
+        print(f"{'='*50}")
 
-        history.append({
-            "iteration": iteration,
-            "prompt": prompt,
-            "response": response,
-            "evaluation": evaluation,
+        history = []
+        parallel_code = ""
+        prompt = build_initial_prompt(sequential_code)
+        trial_success = False
+
+        for iteration in range(1, MAX_ITERATIONS + 1):
+            print(f"\n=== Iteration {iteration} ===")
+
+            try:
+                response = call_gemini(prompt)
+            except Exception as e:
+                print(f"  API error on trial {trial} iteration {iteration}: {e}")
+                if all_trials:
+                    path = save_results("partial")
+                    print(f"  Partial results saved to {path}")
+                raise
+            parallel_code = extract_cpp(response)
+            evaluation = evaluate(parallel_code, seq_bin, inputs)
+
+            history.append({
+                "iteration": iteration,
+                "prompt": prompt,
+                "response": response,
+                "evaluation": evaluation,
+            })
+
+            all_ok = all(
+                r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
+                and r["parallel_ms"] is not None and r["parallel_ms"] <= r["sequential_ms"]
+                for r in evaluation.values()
+            )
+
+            for name, r in evaluation.items():
+                ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]) else "FAIL"
+                par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
+                seq_ms = f"{r['sequential_ms']:.0f}ms"
+                print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
+
+            if all_ok:
+                print(f"Trial {trial}: All checks passed in {iteration} iteration(s).")
+                trial_success = True
+                break
+
+            if iteration < MAX_ITERATIONS:
+                prompt = build_refine_prompt(sequential_code, parallel_code, evaluation)
+
+        if not trial_success:
+            print(f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations.")
+
+        all_trials.append({
+            "trial": trial,
+            "success": trial_success,
+            "iterations_used": len(history),
+            "history": history,
         })
 
-        all_ok = all(
-            r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
-            and r["parallel_ms"] is not None and r["parallel_ms"] <= r["sequential_ms"]
-            for r in evaluation.values()
-        )
+    # Summary
+    successes = sum(t["success"] for t in all_trials)
+    print(f"\n{'='*50}")
+    print(f"SUMMARY: {successes}/{NUM_TRIALS} trials passed")
+    for t in all_trials:
+        status = "PASS" if t["success"] else "FAIL"
+        print(f"  Trial {t['trial']}: {status} ({t['iterations_used']} iteration(s))")
+    print(f"{'='*50}")
 
-        for name, r in evaluation.items():
-            ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]) else "FAIL"
-            par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
-            seq_ms = f"{r['sequential_ms']:.0f}ms"
-            print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
-
-        if all_ok:
-            print("All checks passed.")
-            break
-
-        if iteration < MAX_ITERATIONS:
-            prompt = build_refine_prompt(sequential_code, parallel_code, evaluation)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = RUNS_DIR / f"{timestamp}.json"
-    out_path.write_text(json.dumps({"history": history}, indent=2))
-    print(f"\nHistory saved to {out_path}")
+    out_path = save_results()
+    print(f"\nResults saved to {out_path}")
 
 
 if __name__ == "__main__":
