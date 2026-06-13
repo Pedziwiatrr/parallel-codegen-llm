@@ -71,6 +71,32 @@ def call_model(model_name: str, prompt: str) -> str:
     raise ValueError(f"Unknown model: {model_name}")
 
 
+# Ordered from most to least severe — used by dominant_failure().
+_OUTCOME_PRIORITY = ["COMPILE_FAIL", "TSAN_RACE", "TIMEOUT", "MISMATCH", "SLOWER", "OK"]
+
+
+def compute_outcome(entry: dict) -> str:
+    if not entry["compile_ok"]:
+        return "COMPILE_FAIL"
+    if not entry["tsan_clean"]:
+        return "TSAN_RACE"
+    if entry["timed_out"]:
+        return "TIMEOUT"
+    if not entry["output_matches"]:
+        return "MISMATCH"
+    if entry["parallel_ms"] is not None and entry["parallel_ms"] > entry["sequential_ms"]:
+        return "SLOWER"
+    return "OK"
+
+
+def dominant_failure(evaluation: dict) -> str:
+    outcomes = {e["outcome"] for e in evaluation.values()}
+    for outcome in _OUTCOME_PRIORITY:
+        if outcome in outcomes:
+            return outcome
+    return "OK"
+
+
 def extract_cpp(text: str) -> str:
     start = text.find("```cpp")
     if start == -1:
@@ -148,22 +174,25 @@ def evaluate(
             "tsan_clean": False,
             "tsan_stderr": "",
             "output_matches": False,
+            "timed_out": False,
             "parallel_ms": None,
             "sequential_ms": seq_ms,
         }
 
         if compile_ok_tsan:
-            _, tsan_stderr, _, timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
-            entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not timed_out
+            _, tsan_stderr, _, tsan_timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
+            entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
             entry["tsan_stderr"] = tsan_stderr
 
         if compile_ok_bin:
             par_stdout, _, par_ms, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+            entry["timed_out"] = timed_out
             entry["output_matches"] = (
                 sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
             )
             entry["parallel_ms"] = par_ms
 
+        entry["outcome"] = compute_outcome(entry)
         results[name] = entry
 
     return results
@@ -323,13 +352,17 @@ def main() -> None:
             if not trial_success:
                 print(f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations.")
 
-            all_trials.append({
+            last_eval = history[-1]["evaluation"] if history else {}
+            trial_record: dict = {
                 "model": model,
                 "trial": trial,
                 "success": trial_success,
                 "iterations_used": len(history),
                 "history": history,
-            })
+            }
+            if not trial_success and last_eval:
+                trial_record["failure_type"] = dominant_failure(last_eval)
+            all_trials.append(trial_record)
 
     # Summary
     print(f"\n{'='*50}")
@@ -339,7 +372,7 @@ def main() -> None:
         successes = sum(t["success"] for t in model_trials)
         print(f"\n  {model}: {successes}/{NUM_TRIALS} trials passed")
         for t in model_trials:
-            status = "PASS" if t["success"] else "FAIL"
+            status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
             print(f"    Trial {t['trial']}: {status} ({t['iterations_used']} iteration(s))")
     print(f"{'='*50}")
 
