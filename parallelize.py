@@ -1,5 +1,6 @@
 import json
 import os
+import statistics
 import subprocess
 import time
 from datetime import datetime
@@ -14,7 +15,7 @@ INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
 MAX_ITERATIONS = 4
-NUM_TRIALS = 5
+NUM_TRIALS = 20
 TIMEOUT_S = 120
 TMP_DIR = Path("/tmp/pgllm")
 MODELS = ["gemini-2.5-flash", "claude-haiku-4-5-20251001"]
@@ -252,6 +253,97 @@ Previous parallel attempt (fix this):
 ```"""
 
 
+def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
+    per_model = {}
+    for model in models:
+        trials = [t for t in all_trials if t["model"] == model]
+        successes = [t for t in trials if t["success"]]
+        failures = [t for t in trials if not t["success"]]
+
+        iter_list = [t["iterations_used"] for t in successes]
+        failure_counts: dict[str, int] = {}
+        for t in failures:
+            ft = t.get("failure_type")
+            if ft:
+                failure_counts[ft] = failure_counts.get(ft, 0) + 1
+
+        per_model[model] = {
+            "num_trials": len(trials),
+            "successes": len(successes),
+            "success_rate": round(100 * len(successes) / len(trials), 1) if trials else 0.0,
+            "mean_iter_to_success": round(statistics.mean(iter_list), 2) if iter_list else None,
+            "median_iter_to_success": float(statistics.median(iter_list)) if iter_list else None,
+            "failure_types": failure_counts,
+        }
+
+    return {
+        "models": models,
+        "num_trials_per_model": NUM_TRIALS,
+        "max_iterations": MAX_ITERATIONS,
+        "per_model": per_model,
+    }
+
+
+def print_summary_table(summary: dict) -> None:
+    col_w = max(len(m) for m in summary["per_model"]) + 2
+    width = col_w + 56
+    hdr = (
+        f"{'Model':<{col_w}} {'n':>5} {'Sukces':>9} "
+        f"{'Sr.iter':>8} {'Med.iter':>9}  Typy porazek"
+    )
+    print(f"\n{'='*width}")
+    print("PODSUMOWANIE WYNIKOW")
+    print(f"{'='*width}")
+    print(hdr)
+    print("-" * width)
+    for model, s in summary["per_model"].items():
+        mean_s = f"{s['mean_iter_to_success']:.2f}" if s["mean_iter_to_success"] is not None else "N/A"
+        median_s = f"{s['median_iter_to_success']:.1f}" if s["median_iter_to_success"] is not None else "N/A"
+        ft_str = ", ".join(
+            f"{k}:{v}" for k, v in sorted(s["failure_types"].items(), key=lambda x: -x[1])
+        ) or "-"
+        print(
+            f"{model:<{col_w}} {s['num_trials']:>5} {s['success_rate']:>8.1f}%"
+            f" {mean_s:>8} {median_s:>9}  {ft_str}"
+        )
+    print(f"{'='*width}")
+
+
+def generate_latex(summary: dict) -> str:
+    rows = []
+    for model, s in summary["per_model"].items():
+        mean_s = f"{s['mean_iter_to_success']:.2f}" if s["mean_iter_to_success"] is not None else "--"
+        median_s = (
+            f"{s['median_iter_to_success']:.1f}" if s["median_iter_to_success"] is not None else "--"
+        )
+        ft_parts = [
+            k.replace("_", r"\_") + f":{v}"
+            for k, v in sorted(s["failure_types"].items(), key=lambda x: -x[1])
+        ]
+        ft_str = ", ".join(ft_parts) if ft_parts else "--"
+        model_tex = model.replace("_", r"\_")
+        rows.append(
+            f"  {model_tex} & {s['num_trials']} & {s['success_rate']:.1f}\\%"
+            f" & {mean_s} & {median_s} & {ft_str} \\\\"
+        )
+
+    return "\n".join([
+        "% Wymaga: \\usepackage{booktabs} w preambule",
+        "\\begin{table}[htb]",
+        "  \\centering",
+        "  \\caption{Wyniki generowania r\\'{o}wnoleg\\l{}ego BFS}",
+        "  \\label{tab:results}",
+        "  \\begin{tabular}{@{}lrrrrl@{}}",
+        "    \\toprule",
+        "    Model & $n$ & Sukces & $\\bar{x}$~iter. & Med.~iter. & Typy pora\\.{z}ek \\\\",
+        "    \\midrule",
+        *rows,
+        "    \\bottomrule",
+        "  \\end{tabular}",
+        "\\end{table}",
+    ])
+
+
 def main() -> None:
     load_dotenv()
 
@@ -279,12 +371,12 @@ def main() -> None:
     for name, (_, ms) in seq_data.items():
         print(f"  {name}: {ms:.1f} ms")
 
+    run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     all_trials = []
 
     def save_results(label: str = "") -> Path:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         suffix = f"_{label}" if label else ""
-        out_path = RUNS_DIR / f"{timestamp}{suffix}.json"
+        out_path = RUNS_DIR / f"{run_ts}{suffix}.json"
         out_path.write_text(json.dumps({
             "models": MODELS,
             "num_trials": NUM_TRIALS,
@@ -364,20 +456,37 @@ def main() -> None:
                 trial_record["failure_type"] = dominant_failure(last_eval)
             all_trials.append(trial_record)
 
-    # Summary
+    # Per-trial status log
     print(f"\n{'='*50}")
-    print("SUMMARY")
-    for model in MODELS:
-        model_trials = [t for t in all_trials if t["model"] == model]
-        successes = sum(t["success"] for t in model_trials)
-        print(f"\n  {model}: {successes}/{NUM_TRIALS} trials passed")
-        for t in model_trials:
-            status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
-            print(f"    Trial {t['trial']}: {status} ({t['iterations_used']} iteration(s))")
+    print("TRIAL LOG")
     print(f"{'='*50}")
+    for model in MODELS:
+        print(f"\n  {model}")
+        for t in (x for x in all_trials if x["model"] == model):
+            status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
+            print(f"    Trial {t['trial']:>2}: {status} — {t['iterations_used']} iter.")
 
+    # Aggregate summary
+    summary = compute_summary(all_trials, MODELS)
+    print_summary_table(summary)
+
+    # Save full results JSON
     out_path = save_results()
-    print(f"\nResults saved to {out_path}")
+    print(f"\nResults  : {out_path}")
+
+    # Save summary JSON
+    summary_path = RUNS_DIR / f"{run_ts}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2))
+    print(f"Summary  : {summary_path}")
+
+    # Generate and save LaTeX table
+    latex = generate_latex(summary)
+    latex_path = RUNS_DIR / f"{run_ts}_table.tex"
+    latex_path.write_text(latex, encoding="utf-8")
+    print(f"LaTeX    : {latex_path}")
+    print(f"\n{'-'*60}")
+    print(latex)
+    print(f"{'-'*60}")
 
 
 if __name__ == "__main__":
