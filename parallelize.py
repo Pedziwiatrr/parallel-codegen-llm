@@ -16,7 +16,7 @@ RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
 MAX_ITERATIONS = 4
 NUM_TRIALS = 10
-TIMEOUT_S = 30
+TIMEOUT_S = 15
 TMP_DIR = Path("/tmp/pgllm")
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
@@ -428,7 +428,9 @@ def main() -> None:
                 )
 
                 for name, r in evaluation.items():
-                    ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]) else "FAIL"
+                    ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
+                                      and r["parallel_ms"] is not None
+                                      and r["parallel_ms"] <= r["sequential_ms"]) else "FAIL"
                     par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
                     seq_ms = f"{r['sequential_ms']:.0f}ms"
                     print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
@@ -455,6 +457,8 @@ def main() -> None:
             if not trial_success and last_eval:
                 trial_record["failure_type"] = dominant_failure(last_eval)
             all_trials.append(trial_record)
+
+        save_results()
 
     # Per-trial status log
     print(f"\n{'='*50}")
