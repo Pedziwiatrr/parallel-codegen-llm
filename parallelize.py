@@ -15,15 +15,15 @@ INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
 MAX_ITERATIONS = 4
-NUM_TRIALS = 20
-TIMEOUT_S = 120
+NUM_TRIALS = 10
+TIMEOUT_S = 30
 TMP_DIR = Path("/tmp/pgllm")
-MODELS = ["gemini-2.5-flash", "claude-haiku-4-5-20251001"]
+MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
 
 def _call_gemini(model_name: str, prompt: str) -> str:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    for attempt in range(5):
+    for attempt in range(8):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -31,7 +31,7 @@ def _call_gemini(model_name: str, prompt: str) -> str:
             )
             return response.text
         except Exception as e:
-            if attempt == 4:
+            if attempt == 7:
                 raise
             code = getattr(e, "status_code", None) or getattr(e, "code", None)
             if code not in (429, 503):
