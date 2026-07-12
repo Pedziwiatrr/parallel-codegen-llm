@@ -1,0 +1,16 @@
+file,topology,n,reps,parse_ms,bfs_ms,print_ms,bfs_print_ms,total_ms
+gemini_trial4_winner,random,100000,5,226.622,8.983,3.768,,238.701
+gemini_trial4_winner,tree,100000,5,13.734,8.687,3.661,,26.23
+gemini_trial4_winner,line,100000,5,13.209,2.153,3.356,,18.688
+gemini_trial6_winner,random,100000,5,230.994,35.437,3.73,,267.099
+gemini_trial6_winner,tree,100000,5,12.718,23.502,4.104,,39.477
+gemini_trial6_winner,line,100000,5,12.16,2.821,3.711,,18.654
+seq_reference,random,100000,5,419.802,,,26.777,444.538
+seq_reference,tree,100000,5,33.528,,,4.35,37.941
+seq_reference,line,100000,5,33.263,,,4.14,37.34
+sonnet_trial10_winner,random,100000,5,196.929,7.003,3.608,,207.807
+sonnet_trial10_winner,tree,100000,5,13.288,5.601,3.546,,22.558
+sonnet_trial10_winner,line,100000,5,13.146,1.036,3.87,,18.374
+sonnet_trial6_winner,random,100000,5,204.509,7.956,3.534,,215.813
+sonnet_trial6_winner,tree,100000,5,12.92,8.881,3.539,,25.651
+sonnet_trial6_winner,line,100000,5,13.073,1.356,3.343,,17.788

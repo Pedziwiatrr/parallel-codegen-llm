@@ -1,0 +1,5 @@
+file,topology,n,reps,parse_ms,bfs_ms,print_ms,bfs_print_ms,total_ms
+gemini_trial4_winner,line,100000,5,13.209,2.153,3.356,,18.688
+seq_reference,line,100000,5,33.263,,,4.14,37.34
+sonnet_trial10_winner,line,100000,5,13.146,1.036,3.87,,18.374
+sonnet_trial6_winner,line,100000,5,13.073,1.356,3.343,,17.788

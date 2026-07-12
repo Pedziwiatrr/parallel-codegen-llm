@@ -1,0 +1,4 @@
+topology,n,total_ms,total_min,total_max,algo_ms,io_share_percent
+random,100000,503.259,443.823,555.461,26.318,94.8
+tree,100000,43.792,43.242,44.832,4.303,90.2
+line,100000,42.936,42.362,47.318,4.163,90.3

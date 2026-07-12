@@ -1,0 +1,21 @@
+{
+  "models": [
+    "gemini-2.5-flash"
+  ],
+  "num_trials_per_model": 10,
+  "max_iterations": 4,
+  "per_model": {
+    "gemini-2.5-flash": {
+      "num_trials": 10,
+      "successes": 3,
+      "success_rate": 30.0,
+      "mean_iter_to_success": 2,
+      "median_iter_to_success": 2.0,
+      "failure_types": {
+        "SLOWER": 2,
+        "TSAN_RACE": 4,
+        "COMPILE_FAIL": 1
+      }
+    }
+  }
+}
