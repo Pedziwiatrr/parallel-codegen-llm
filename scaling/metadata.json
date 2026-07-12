@@ -1,0 +1,19 @@
+{
+  "date": "2026-07-12T19:57:21",
+  "nproc": 12,
+  "cpu": "AMD Ryzen 5 7530U with Radeon Graphics",
+  "gxx": "g++ (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0",
+  "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+  "reps": 5,
+  "timeout_s": 120,
+  "sizes": [
+    10000,
+    25000,
+    50000,
+    100000,
+    250000,
+    500000,
+    1000000
+  ],
+  "compile_flags": "-std=c++17 -O2 -pthread"
+}
