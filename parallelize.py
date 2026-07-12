@@ -288,11 +288,11 @@ def print_summary_table(summary: dict) -> None:
     col_w = max(len(m) for m in summary["per_model"]) + 2
     width = col_w + 56
     hdr = (
-        f"{'Model':<{col_w}} {'n':>5} {'Sukces':>9} "
-        f"{'Sr.iter':>8} {'Med.iter':>9}  Typy porazek"
+        f"{'Model':<{col_w}} {'n':>5} {'Success':>9} "
+        f"{'Mean.it':>8} {'Med.iter':>9}  Failure types"
     )
     print(f"\n{'='*width}")
-    print("PODSUMOWANIE WYNIKOW")
+    print("RESULTS SUMMARY")
     print(f"{'='*width}")
     print(hdr)
     print("-" * width)
@@ -307,41 +307,6 @@ def print_summary_table(summary: dict) -> None:
             f" {mean_s:>8} {median_s:>9}  {ft_str}"
         )
     print(f"{'='*width}")
-
-
-def generate_latex(summary: dict) -> str:
-    rows = []
-    for model, s in summary["per_model"].items():
-        mean_s = f"{s['mean_iter_to_success']:.2f}" if s["mean_iter_to_success"] is not None else "--"
-        median_s = (
-            f"{s['median_iter_to_success']:.1f}" if s["median_iter_to_success"] is not None else "--"
-        )
-        ft_parts = [
-            k.replace("_", r"\_") + f":{v}"
-            for k, v in sorted(s["failure_types"].items(), key=lambda x: -x[1])
-        ]
-        ft_str = ", ".join(ft_parts) if ft_parts else "--"
-        model_tex = model.replace("_", r"\_")
-        rows.append(
-            f"  {model_tex} & {s['num_trials']} & {s['success_rate']:.1f}\\%"
-            f" & {mean_s} & {median_s} & {ft_str} \\\\"
-        )
-
-    return "\n".join([
-        "% Wymaga: \\usepackage{booktabs} w preambule",
-        "\\begin{table}[htb]",
-        "  \\centering",
-        "  \\caption{Wyniki generowania r\\'{o}wnoleg\\l{}ego BFS}",
-        "  \\label{tab:results}",
-        "  \\begin{tabular}{@{}lrrrrl@{}}",
-        "    \\toprule",
-        "    Model & $n$ & Sukces & $\\bar{x}$~iter. & Med.~iter. & Typy pora\\.{z}ek \\\\",
-        "    \\midrule",
-        *rows,
-        "    \\bottomrule",
-        "  \\end{tabular}",
-        "\\end{table}",
-    ])
 
 
 def main() -> None:
@@ -482,15 +447,6 @@ def main() -> None:
     summary_path = RUNS_DIR / f"{run_ts}_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2))
     print(f"Summary  : {summary_path}")
-
-    # Generate and save LaTeX table
-    latex = generate_latex(summary)
-    latex_path = RUNS_DIR / f"{run_ts}_table.tex"
-    latex_path.write_text(latex, encoding="utf-8")
-    print(f"LaTeX    : {latex_path}")
-    print(f"\n{'-'*60}")
-    print(latex)
-    print(f"{'-'*60}")
 
 
 if __name__ == "__main__":
