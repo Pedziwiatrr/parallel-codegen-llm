@@ -11,35 +11,27 @@ build/
 # Environment
 .env
 
-# Project outputs (keep run JSONs, ignore logs and generated leftovers)
+# Project outputs
 runs/*
 !runs/*.json
-experiments/bfs/inputs/
 
 # Build artifacts
 *.out
 *.o
 
-# Compiled experiment binaries (extensionless)
-experiments/bfs/gem_*
-experiments/bfs/son_*
-experiments/bfs/seq_*
-experiments/bfs/tsan_*
-experiments/bfs/verify_*
-experiments/bfs/parallel/gemini_2.5_flash/bfs_gemini_*
-experiments/bfs/parallel/gemini_2.5_flash/verify_gemini
-experiments/bfs/parallel/sonnet_4.6/bfs_sonnet_*
-experiments/bfs/parallel/sonnet_4.6/verify_sonnet
-experiments/bfs/sequential/bfs_gfg_*
+# experiments/bfs
+experiments/bfs/**
+!experiments/bfs/**/
+!experiments/bfs/**/*.cpp
 
-# Scaling experiment: generated artifacts and measurement outputs
+# Scaling experiment
 scaling/graphs/
 scaling/bin/
 scaling/instrumented/
 scaling/verify/bin/
+scaling/verify/phase_src/
 scaling/plots/
-scaling/metadata.json
 
-# Local working files (reports, notes, scratch)
+# Local working files
 local/
 draft_scripts/
