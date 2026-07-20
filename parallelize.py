@@ -22,6 +22,7 @@ MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
 
 def _call_gemini(model_name: str, prompt: str) -> str:
+    """Call Gemini with retries on transient API errors."""
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     for attempt in range(8):
         try:
@@ -43,6 +44,7 @@ def _call_gemini(model_name: str, prompt: str) -> str:
 
 
 def _call_claude(model_name: str, prompt: str) -> str:
+    """Call Claude with retries on transient API errors."""
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
     for attempt in range(5):
         try:
@@ -65,6 +67,7 @@ def _call_claude(model_name: str, prompt: str) -> str:
 
 
 def call_model(model_name: str, prompt: str) -> str:
+    """Route the prompt to the right provider."""
     if model_name.startswith("gemini"):
         return _call_gemini(model_name, prompt)
     if model_name.startswith("claude"):
@@ -72,11 +75,12 @@ def call_model(model_name: str, prompt: str) -> str:
     raise ValueError(f"Unknown model: {model_name}")
 
 
-# Ordered from most to least severe — used by dominant_failure().
+# Ordered from most to least severe, used by dominant_failure().
 _OUTCOME_PRIORITY = ["COMPILE_FAIL", "TSAN_RACE", "TIMEOUT", "MISMATCH", "SLOWER", "OK"]
 
 
 def compute_outcome(entry: dict) -> str:
+    """Classify one graph's result as OK or its worst failure."""
     if not entry["compile_ok"]:
         return "COMPILE_FAIL"
     if not entry["tsan_clean"]:
@@ -91,6 +95,7 @@ def compute_outcome(entry: dict) -> str:
 
 
 def dominant_failure(evaluation: dict) -> str:
+    """Pick the most severe outcome across graphs."""
     outcomes = {e["outcome"] for e in evaluation.values()}
     for outcome in _OUTCOME_PRIORITY:
         if outcome in outcomes:
@@ -99,6 +104,7 @@ def dominant_failure(evaluation: dict) -> str:
 
 
 def extract_cpp(text: str) -> str:
+    """Extract the C++ code block from a model response."""
     start = text.find("```cpp")
     if start == -1:
         return text
@@ -110,6 +116,7 @@ def extract_cpp(text: str) -> str:
 
 
 def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, str]:
+    """Compile with g++, optionally under ThreadSanitizer."""
     flags = ["-std=c++17", "-O2", "-pthread"]
     if tsan:
         flags += ["-g", "-fsanitize=thread"]
@@ -122,6 +129,7 @@ def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, st
 
 
 def run_binary(binary: Path, input_file: Path, timeout_s: int) -> tuple[str, str, float, bool]:
+    """Run a binary on an input file and time it."""
     try:
         with open(input_file) as f:
             t0 = time.perf_counter()
@@ -152,6 +160,7 @@ def evaluate(
     seq_data: dict[str, tuple[str, float]],
     inputs: list[Path],
 ) -> dict:
+    """Compile a generated source and check it on every graph against the sequential reference."""
     TMP_DIR.mkdir(exist_ok=True)
     parallel_src = TMP_DIR / "parallel.cpp"
     parallel_src.write_text(parallel_cpp_source)
@@ -200,6 +209,7 @@ def evaluate(
 
 
 def build_initial_prompt(sequential_code: str) -> str:
+    """Build the first prompt asking for a parallel BFS."""
     return f"""You are an expert C++ programmer. Parallelize the following BFS implementation using std::thread.
 
 Requirements:
@@ -215,6 +225,7 @@ Sequential implementation:
 
 
 def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation: dict) -> str:
+    """Build the retry prompt with evaluation feedback."""
     lines = []
     for name, r in evaluation.items():
         lines.append(f"Input: {name}")
@@ -254,6 +265,7 @@ Previous parallel attempt (fix this):
 
 
 def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
+    """Aggregate trial results per model."""
     per_model = {}
     for model in models:
         trials = [t for t in all_trials if t["model"] == model]
@@ -285,6 +297,7 @@ def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
 
 
 def print_summary_table(summary: dict) -> None:
+    """Print the summary as a text table."""
     col_w = max(len(m) for m in summary["per_model"]) + 2
     width = col_w + 56
     hdr = (
@@ -310,6 +323,7 @@ def print_summary_table(summary: dict) -> None:
 
 
 def main() -> None:
+    """Run all trials for every model and save results."""
     load_dotenv()
 
     INPUTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -433,7 +447,7 @@ def main() -> None:
         print(f"\n  {model}")
         for t in (x for x in all_trials if x["model"] == model):
             status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
-            print(f"    Trial {t['trial']:>2}: {status} — {t['iterations_used']} iter.")
+            print(f"    Trial {t['trial']:>2}: {status} - {t['iterations_used']} iter.")
 
     # Aggregate summary
     summary = compute_summary(all_trials, MODELS)
