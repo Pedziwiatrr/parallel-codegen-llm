@@ -1,3 +1,4 @@
+import argparse
 import csv
 import json
 from collections import Counter
@@ -11,7 +12,36 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "plots"
 
-TOPO_LABEL = {"random": "Random graph", "tree": "Binary tree", "line": "Chain"}
+LABELS = {
+    "en": {
+        "topo": {"random": "Random graph", "tree": "Binary tree", "line": "Chain"},
+        "xlabel_n": "Number of vertices N",
+        "ylabel_speedup": "Speedup ($T_{seq}$ / $T_{par}$)",
+        "ylabel_time": "Execution time [ms]",
+        "seq_ref": "Sequential reference",
+        "succ_trials": "Successful trials",
+        "fail_trials": "Failed trials",
+        "winner": "winner",
+        "nearmiss": "near-miss",
+        "nearmiss_ylabel": "Speedup ($T_{seq}$ / $T_{par}$), binary tree",
+        "parity": "parity ($T_{par} = T_{seq}$)",
+    },
+    "pl": {
+        "topo": {"random": "Graf losowy", "tree": "Drzewo binarne", "line": "Łańcuch"},
+        "xlabel_n": "Liczba wierzchołków N",
+        "ylabel_speedup": "Przyspieszenie ($T_{seq}$ / $T_{par}$)",
+        "ylabel_time": "Czas wykonania [ms]",
+        "seq_ref": "Referencja sekwencyjna",
+        "succ_trials": "Udane próby",
+        "fail_trials": "Nieudane próby",
+        "winner": "zwycięzca",
+        "nearmiss": "prawie udany",
+        "nearmiss_ylabel": "Przyspieszenie ($T_{seq}$ / $T_{par}$), drzewo binarne",
+        "parity": "próg $T_{par} = T_{seq}$",
+    },
+}
+L = LABELS["en"]
+
 TOPOLOGIES = ["random", "tree", "line"]
 
 MODEL_COLOR = {"sonnet": "tab:blue", "gemini": "tab:orange", "haiku": "tab:green"}
@@ -46,7 +76,7 @@ def save(fig, name: str) -> None:
 
 def code_label(row: dict) -> str:
     m = row["model"].capitalize()
-    s = "winner" if row["status"] == "winner" else "near-miss"
+    s = L["winner"] if row["status"] == "winner" else L["nearmiss"]
     return f"{m} t{row['trial']} ({s})"
 
 
@@ -93,9 +123,9 @@ def plot_speedup(rows: list[dict]) -> None:
                     label=code_label(pts[0]), **code_style(pts[0]))
         ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":")
         ax.set_xscale("log")
-        ax.set_title(TOPO_LABEL[topo])
-        ax.set_xlabel("Number of vertices N")
-    axes[0].set_ylabel("Speedup ($T_{seq}$ / $T_{par}$)")
+        ax.set_title(L["topo"][topo])
+        ax.set_xlabel(L["xlabel_n"])
+    axes[0].set_ylabel(L["ylabel_speedup"])
     handles, labels = axes[0].get_legend_handles_labels()
     for ax in axes[1:]:
         h, l = ax.get_legend_handles_labels()
@@ -118,7 +148,7 @@ def plot_times(rows: list[dict]) -> None:
                 seq_pts[r["n"]] = r["seq_ms"]
         ns = sorted(seq_pts)
         ax.plot(ns, [seq_pts[n] for n in ns], color="black", linewidth=2.0,
-                label="Sequential reference", zorder=5)
+                label=L["seq_ref"], zorder=5)
         for f in files:
             pts = sorted(
                 (r for r in rows if r["file"] == f and r["topology"] == topo and valid(r)),
@@ -130,9 +160,9 @@ def plot_times(rows: list[dict]) -> None:
                     label=code_label(pts[0]), **code_style(pts[0]))
         ax.set_xscale("log")
         ax.set_yscale("log")
-        ax.set_title(TOPO_LABEL[topo])
-        ax.set_xlabel("Number of vertices N")
-    axes[0].set_ylabel("Execution time [ms]")
+        ax.set_title(L["topo"][topo])
+        ax.set_xlabel(L["xlabel_n"])
+    axes[0].set_ylabel(L["ylabel_time"])
     handles, labels = [], []
     for ax in axes:
         h, l = ax.get_legend_handles_labels()
@@ -169,7 +199,7 @@ def plot_success(trials_by_model: dict[str, list[dict]]) -> None:
         ax.text(xi, s + 0.12, f"{s}/{n}", ha="center", fontsize=10)
     ax.set_xticks(list(x))
     ax.set_xticklabels([MODEL_LABEL[m] for m in models], fontsize=9)
-    ax.set_ylabel("Successful trials")
+    ax.set_ylabel(L["succ_trials"])
     ax.set_ylim(0, max(total))
     ax.set_yticks(range(0, max(total) + 1, 2))
     save(fig, "success_rate")
@@ -194,7 +224,7 @@ def plot_failures(trials_by_model: dict[str, list[dict]]) -> None:
         bottom = [b + v for b, v in zip(bottom, vals)]
     ax.set_xticks(list(x))
     ax.set_xticklabels([MODEL_LABEL[m] for m in models], fontsize=9)
-    ax.set_ylabel("Failed trials")
+    ax.set_ylabel(L["fail_trials"])
     ax.legend(fontsize=8)
     save(fig, "failure_types")
 
@@ -209,15 +239,21 @@ def plot_nearmiss_tree(rows: list[dict]) -> None:
             continue
         ax.plot([r["n"] for r in pts], [r["speedup"] for r in pts],
                 label=code_label(pts[0]), **code_style(pts[0]))
-    ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":", label="parity ($T_{par} = T_{seq}$)")
+    ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":", label=L["parity"])
     ax.set_xscale("log")
-    ax.set_xlabel("Number of vertices N")
-    ax.set_ylabel("Speedup ($T_{seq}$ / $T_{par}$), binary tree")
+    ax.set_xlabel(L["xlabel_n"])
+    ax.set_ylabel(L["nearmiss_ylabel"])
     ax.legend(fontsize=8, loc="center left", bbox_to_anchor=(1.02, 0.5))
     save(fig, "nearmiss_tree")
 
 
 def main() -> None:
+    global L
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lang", choices=["en", "pl"], default="en")
+    args = parser.parse_args()
+    L = LABELS[args.lang]
+
     OUT.mkdir(exist_ok=True)
     trials_by_model = load_pipeline_trials()
     plot_success(trials_by_model)
