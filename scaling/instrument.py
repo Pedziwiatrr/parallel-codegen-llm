@@ -1,6 +1,7 @@
-import re
 import shutil
 from pathlib import Path
+
+from instrument_common import INCLUDES, find_read_loop_end
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -8,28 +9,11 @@ SRC_DIR = HERE / "extracted"
 OUT_DIR = HERE / "instrumented"
 SEQ_SRC = ROOT / "experiments/bfs/sequential.cpp"
 
-INCLUDES = [
-    "#include <chrono>  // BENCH",
-    "#include <cstdio>  // BENCH",
-]
 START_LINE = "    auto bench_t0 = std::chrono::steady_clock::now(); // BENCH"
 STOP_LINES = [
     "    std::cout.flush(); // BENCH",
     "    std::fprintf(stderr, \"BENCH_MS %.3f\\n\", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_t0).count()); // BENCH",
 ]
-
-
-def find_read_loop_end(lines: list[str]) -> int:
-    cin_idx = next(i for i, l in enumerate(lines) if "std::cin >> u >> v" in l)
-    for_idx = next(
-        i for i in range(cin_idx, -1, -1) if re.search(r"\bfor\s*\(", lines[i])
-    )
-    depth = 0
-    for i in range(for_idx, len(lines)):
-        depth += lines[i].count("{") - lines[i].count("}")
-        if depth == 0 and i > for_idx:
-            return i
-    raise ValueError("end of the edge-reading loop not found")
 
 
 def instrument(text: str) -> str:
