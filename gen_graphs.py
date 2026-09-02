@@ -1,7 +1,13 @@
 import random
+import sys
 from pathlib import Path
 
-OUTPUT_DIR = Path("experiments/bfs/inputs")
+DEFAULT_N = 100000
+BASE_DIR = Path("experiments/bfs")
+
+
+def output_dir_for(n: int) -> Path:
+    return BASE_DIR / ("inputs" if n == DEFAULT_N else f"inputs_{n}")
 
 
 def write_graph(path: Path, n: int, edges: list[tuple[int, int]]) -> None:
@@ -42,22 +48,22 @@ def gen_disconnected(n_first: int, n_total: int, avg_degree: int, seed: int) -> 
     return list(edge_set)
 
 
-def main() -> None:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    n = 100000
+def main(n: int = DEFAULT_N) -> None:
+    out_dir = output_dir_for(n)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_graph(OUTPUT_DIR / "random.txt", n, gen_random(n, 16, 42))
+    write_graph(out_dir / "random.txt", n, gen_random(n, 16, 42))
     print("random.txt written")
 
-    write_graph(OUTPUT_DIR / "tree.txt", n, gen_tree(n))
+    write_graph(out_dir / "tree.txt", n, gen_tree(n))
     print("tree.txt written")
 
-    write_graph(OUTPUT_DIR / "line.txt", n, gen_line(n))
+    write_graph(out_dir / "line.txt", n, gen_line(n))
     print("line.txt written")
 
-    write_graph(OUTPUT_DIR / "disconnected.txt", n, gen_disconnected(30000, n, 16, 42))
+    write_graph(out_dir / "disconnected.txt", n, gen_disconnected(int(n * 0.3), n, 16, 42))
     print("disconnected.txt written")
 
 
 if __name__ == "__main__":
-    main()
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_N)
