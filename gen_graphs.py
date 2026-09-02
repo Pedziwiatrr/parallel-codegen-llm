@@ -30,6 +30,18 @@ def gen_line(n: int) -> list[tuple[int, int]]:
     return [(i, i + 1) for i in range(n - 1)]
 
 
+def gen_disconnected(n_first: int, n_total: int, avg_degree: int, seed: int) -> list[tuple[int, int]]:
+    rng = random.Random(seed)
+    edge_set: set[tuple[int, int]] = set()
+    for lo, hi in ((0, n_first), (n_first, n_total)):
+        for u in range(lo, hi):
+            for _ in range(avg_degree // 2):
+                v = rng.randrange(lo, hi)
+                if v != u and (u, v) not in edge_set and (v, u) not in edge_set:
+                    edge_set.add((u, v))
+    return list(edge_set)
+
+
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     n = 100000
@@ -42,6 +54,9 @@ def main() -> None:
 
     write_graph(OUTPUT_DIR / "line.txt", n, gen_line(n))
     print("line.txt written")
+
+    write_graph(OUTPUT_DIR / "disconnected.txt", n, gen_disconnected(30000, n, 16, 42))
+    print("disconnected.txt written")
 
 
 if __name__ == "__main__":

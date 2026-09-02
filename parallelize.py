@@ -13,7 +13,7 @@ from google import genai
 SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
 INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
-INPUT_FILES = ["random.txt", "tree.txt", "line.txt"]
+INPUT_FILES = ["random.txt", "tree.txt", "line.txt", "disconnected.txt"]
 MAX_ITERATIONS = 4
 NUM_TRIALS = 10
 TIMEOUT_S = 15
