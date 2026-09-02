@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 from google import genai
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "scaling"))
-from instrument import instrument
+from instrument import OUTPUT_MARKER, instrument
 
 import gen_graphs
 
@@ -94,6 +95,14 @@ _OUTCOME_PRIORITY = [
 ]
 
 
+def speedup_of(entry: dict) -> float | None:
+    """Sequential traversal time over the scored parallel time (traversal + output-section excess)."""
+    scored = entry["parallel_scored_ms"]
+    if scored is None:
+        return None
+    return entry["sequential_ms"] / scored if scored > 0 else float("inf")
+
+
 def compute_outcome(entry: dict) -> str:
     """Classify one graph's result as OK or its worst failure."""
     if not entry["compile_ok"]:
@@ -108,13 +117,10 @@ def compute_outcome(entry: dict) -> str:
         return "TIMEOUT"
     if not entry["output_matches"]:
         return "MISMATCH"
-    if entry["mode"] == "full" and entry["parallel_ms"] is None:
-        return "INSTRUMENT_FAIL"
     if entry["mode"] == "full":
-        speedup = (
-            entry["sequential_ms"] / entry["parallel_ms"]
-            if entry["parallel_ms"] > 0 else float("inf")
-        )
+        speedup = speedup_of(entry)
+        if speedup is None:
+            return "INSTRUMENT_FAIL"
         if speedup < entry["speedup_threshold"]:
             return "SLOWER"
     return "OK"
@@ -133,7 +139,7 @@ def iteration_rank(evaluation: dict) -> tuple[int, float]:
     """Sort key for the best iteration so far: lower is better."""
     severity = _OUTCOME_PRIORITY.index(dominant_failure(evaluation))
     total_ms = sum(
-        e["parallel_ms"] if e["parallel_ms"] is not None and not e["timed_out"] else float("inf")
+        e["parallel_scored_ms"] if e["parallel_scored_ms"] is not None and not e["timed_out"] else float("inf")
         for e in evaluation.values()
         if e["mode"] == "full"
     )
@@ -183,10 +189,10 @@ def run_binary(binary: Path, input_file: Path, timeout_s: int) -> tuple[str, str
         return "", "", float(timeout_s * 1000), True
 
 
-def parse_bench_ms(stderr: str) -> float | None:
-    """Extract the BENCH_MS value printed by an instrumented binary."""
+def parse_bench_ms(stderr: str, tag: str = "BENCH_MS") -> float | None:
+    """Extract a timing value printed by an instrumented binary."""
     for line in stderr.splitlines():
-        if line.startswith("BENCH_MS "):
+        if line.startswith(tag + " "):
             try:
                 return float(line.split()[1])
             except (IndexError, ValueError):
@@ -194,18 +200,38 @@ def parse_bench_ms(stderr: str) -> float | None:
     return None
 
 
-def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float]]:
-    """Run the instrumented sequential binary once per input; return {name: (stdout, bench ms)}."""
+BENCH_TAGS = ("BENCH_MS", "BENCH_PRINT_MS")
+_STDOUT_RE = re.compile(
+    r"\bcout\s*(<<|\.\s*(write|put)\s*\()"
+    r"|\b(printf|puts|putchar)\s*\("
+    r"|\b(fputs|fwrite|fprintf|fputc)\s*\([^;]*\bstdout\b"
+)
+
+
+def stdout_before_marker(source: str) -> bool:
+    """Check whether the source writes to stdout before the output marker (comments ignored)."""
+    lines = source.splitlines()
+    marker = next((i for i, l in enumerate(lines) if l.strip() == OUTPUT_MARKER), None)
+    if marker is None:
+        return False
+    prefix = "\n".join(lines[:marker])
+    prefix = re.sub(r"/\*.*?\*/", " ", prefix, flags=re.S)
+    prefix = re.sub(r"//[^\n]*", "", prefix)
+    return _STDOUT_RE.search(prefix) is not None
+
+
+def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float]]:
+    """Run the instrumented sequential binary once per input; return {name: (stdout, bench ms, print ms)}."""
     data = {}
     for inp in inputs:
         stdout, stderr, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
-        data[inp.name] = (stdout, parse_bench_ms(stderr))
+        data[inp.name] = (stdout, parse_bench_ms(stderr), parse_bench_ms(stderr, "BENCH_PRINT_MS"))
     return data
 
 
 def evaluate(
     parallel_cpp_source: str,
-    seq_data: dict[str, tuple[str, float]],
+    seq_data: dict[str, tuple[str, float, float]],
     inputs: list[Path],
 ) -> dict:
     """Compile a generated source and check it on every graph against the sequential reference."""
@@ -222,21 +248,26 @@ def evaluate(
     instrument_error = ""
     instrument_stderr = ""
     if compile_ok:
-        try:
-            instrumented_source = instrument(parallel_cpp_source)
-        except Exception:
-            instrument_error = "pattern_mismatch"
+        if any(tag in parallel_cpp_source for tag in BENCH_TAGS):
+            instrument_error = "bench_string_in_source"
+        elif stdout_before_marker(parallel_cpp_source):
+            instrument_error = "stdout_before_marker"
         else:
-            instr_src = TMP_DIR / "parallel_instr.cpp"
-            instr_src.write_text(instrumented_source)
-            instrument_ok, instrument_stderr = compile_cpp(instr_src, parallel_bin, tsan=False)
-            if not instrument_ok:
-                instrument_error = "instrumented_compile_fail"
+            try:
+                instrumented_source = instrument(parallel_cpp_source)
+            except Exception:
+                instrument_error = "pattern_mismatch"
+            else:
+                instr_src = TMP_DIR / "parallel_instr.cpp"
+                instr_src.write_text(instrumented_source)
+                instrument_ok, instrument_stderr = compile_cpp(instr_src, parallel_bin, tsan=False)
+                if not instrument_ok:
+                    instrument_error = "instrumented_compile_fail"
 
     results = {}
     for inp in inputs:
         name = inp.name
-        seq_stdout, seq_ms = seq_data[name]
+        seq_stdout, seq_ms, seq_print_ms = seq_data[name]
 
         entry: dict = {
             "mode": INPUT_MODES[name],
@@ -253,6 +284,10 @@ def evaluate(
             "timed_out": False,
             "parallel_ms": None,
             "sequential_ms": seq_ms,
+            "print_ms": None,
+            "sequential_print_ms": seq_print_ms,
+            "print_excess_ms": None,
+            "parallel_scored_ms": None,
         }
 
         if compile_ok:
@@ -268,6 +303,14 @@ def evaluate(
                 sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
             )
             entry["parallel_ms"] = float(TIMEOUT_S * 1000) if timed_out else parse_bench_ms(par_stderr)
+            if timed_out:
+                entry["print_excess_ms"] = 0.0
+            else:
+                entry["print_ms"] = parse_bench_ms(par_stderr, "BENCH_PRINT_MS")
+                if entry["print_ms"] is not None:
+                    entry["print_excess_ms"] = max(0.0, entry["print_ms"] - seq_print_ms)
+            if entry["parallel_ms"] is not None and entry["print_excess_ms"] is not None:
+                entry["parallel_scored_ms"] = entry["parallel_ms"] + entry["print_excess_ms"]
             if not entry["output_matches"] and not timed_out:
                 seq_lines = seq_stdout.splitlines()
                 par_lines = par_stdout.splitlines()
@@ -294,6 +337,9 @@ def build_initial_prompt(sequential_code: str) -> str:
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
+- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly "// OUTPUT".
+- The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
+- Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
 - Return a single ```cpp code block with the complete program, no explanation.
 
@@ -314,7 +360,19 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
             lines.append(
                 "The harness could not insert its timing code into the program."
                 " Keep the structure of the sequential reference: read all edges in main"
-                ' inside a for loop containing "std::cin >> u >> v", and end main with "return 0;".'
+                ' inside a for loop containing "std::cin >> u >> v", put exactly one line'
+                ' containing exactly "// OUTPUT" before the printing section, and end main'
+                ' with "return 0;".'
+            )
+        elif first["instrument_error"] == "stdout_before_marker":
+            lines.append(
+                'The program writes to stdout before the "// OUTPUT" marker.'
+                " Nothing may be printed during the traversal; print only after that line."
+            )
+        elif first["instrument_error"] == "bench_string_in_source":
+            lines.append(
+                'The source must not contain the strings "BENCH_MS" or "BENCH_PRINT_MS";'
+                " they are reserved for the harness timing output."
             )
         else:
             lines.append(
@@ -349,13 +407,22 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
                         lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
                 if r["parallel_ms"] is not None:
                     lines.append(
-                        f"  Timed region (BFS + output): parallel {r['parallel_ms']:.1f} ms,"
+                        f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
                         f" sequential {r['sequential_ms']:.1f} ms"
                     )
-                    if r["mode"] == "full":
-                        speedup = (
-                            r["sequential_ms"] / r["parallel_ms"] if r["parallel_ms"] > 0 else float("inf")
+                    if r["print_excess_ms"]:
+                        lines.append(
+                            f"  Output section: parallel {r['print_ms']:.1f} ms,"
+                            f" sequential {r['sequential_print_ms']:.1f} ms;"
+                            f" the excess {r['print_excess_ms']:.1f} ms is added to the parallel time"
                         )
+                if r["mode"] == "full":
+                    speedup = speedup_of(r)
+                    if speedup is None:
+                        lines.append(
+                            "  Harness timing output missing: main must finish by reaching its final return 0;"
+                        )
+                    else:
                         lines.append(f"  Speedup: {speedup:.2f}x (required: >= {r['speedup_threshold']:.2f}x)")
                         if speedup < r["speedup_threshold"]:
                             lines.append("  WARNING: below the required speedup threshold")
@@ -369,6 +436,9 @@ Evaluation results:
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
+- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly "// OUTPUT".
+- The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
+- Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
 - Return a single ```cpp code block with the complete program, no explanation.
 
@@ -444,6 +514,11 @@ def print_summary_table(summary: dict) -> None:
 def main() -> None:
     """Run all trials for every model and save results."""
     load_dotenv()
+    required = {"GEMINI_API_KEY" if m.startswith("gemini") else "ANTHROPIC_API_KEY" for m in MODELS}
+    missing = sorted(k for k in required if not os.environ.get(k))
+    if missing:
+        print(f"Missing API key(s) in .env: {', '.join(missing)}")
+        return
 
     graph_n = int(sys.argv[1]) if len(sys.argv) > 1 else gen_graphs.DEFAULT_N
     inputs_dir = gen_graphs.output_dir_for(graph_n)
@@ -470,11 +545,11 @@ def main() -> None:
 
     print("Measuring sequential baseline (instrumented BFS region, once per graph)...")
     seq_data = measure_sequential(seq_bin, inputs)
-    if any(ms is None for _, ms in seq_data.values()):
-        print("Failed to read BENCH_MS from the sequential baseline")
+    if any(ms is None or print_ms is None for _, ms, print_ms in seq_data.values()):
+        print("Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline")
         return
-    for name, (_, ms) in seq_data.items():
-        print(f"  {name}: {ms:.1f} ms")
+    for name, (_, ms, print_ms) in seq_data.items():
+        print(f"  {name}: traversal {ms:.1f} ms, print {print_ms:.1f} ms")
 
     run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     all_trials = []
@@ -540,7 +615,9 @@ def main() -> None:
 
                 for name, r in evaluation.items():
                     ok_str = "OK" if r["outcome"] == "OK" else "FAIL"
-                    par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
+                    par_ms = f"{r['parallel_scored_ms']:.0f}ms" if r["parallel_scored_ms"] is not None else "N/A"
+                    if r["print_excess_ms"]:
+                        par_ms += f"(+{r['print_excess_ms']:.0f} print)"
                     seq_ms = f"{r['sequential_ms']:.0f}ms"
                     print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
 
