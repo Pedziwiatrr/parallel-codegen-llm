@@ -9,10 +9,15 @@ SRC_DIR = HERE / "extracted"
 OUT_DIR = HERE / "instrumented"
 SEQ_SRC = ROOT / "experiments/bfs/sequential.cpp"
 
+OUTPUT_MARKER = "// OUTPUT"
 START_LINE = "    auto bench_t0 = std::chrono::steady_clock::now(); // BENCH"
 STOP_LINES = [
+    "    auto bench_t1 = std::chrono::steady_clock::now(); // BENCH",
+    "    std::fprintf(stderr, \"BENCH_MS %.3f\\n\", std::chrono::duration<double, std::milli>(bench_t1 - bench_t0).count()); // BENCH",
+]
+END_LINES = [
     "    std::cout.flush(); // BENCH",
-    "    std::fprintf(stderr, \"BENCH_MS %.3f\\n\", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_t0).count()); // BENCH",
+    "    std::fprintf(stderr, \"BENCH_PRINT_MS %.3f\\n\", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_t1).count()); // BENCH",
 ]
 
 
@@ -21,13 +26,19 @@ def instrument(text: str) -> str:
 
     last_include = max(i for i, l in enumerate(lines) if l.startswith("#include"))
     read_end = find_read_loop_end(lines)
+    markers = [i for i, l in enumerate(lines) if l.strip() == OUTPUT_MARKER]
+    if len(markers) != 1:
+        raise ValueError(f"expected exactly one {OUTPUT_MARKER} marker, found {len(markers)}")
+    marker = markers[0]
     last_return = max(i for i, l in enumerate(lines) if l.strip() == "return 0;")
-    assert last_include < read_end < last_return
+    assert last_include < read_end < marker < last_return
 
     out = []
     for i, line in enumerate(lines):
-        if i == last_return:
+        if i == marker:
             out.extend(STOP_LINES)
+        if i == last_return:
+            out.extend(END_LINES)
         out.append(line)
         if i == last_include:
             out.extend(INCLUDES)
@@ -44,7 +55,11 @@ def main() -> None:
     sources = sorted(SRC_DIR.glob("*.cpp")) + [SEQ_SRC]
     for src in sources:
         name = "seq_reference.cpp" if src == SEQ_SRC else src.name
-        (OUT_DIR / name).write_text(instrument(src.read_text()))
+        try:
+            (OUT_DIR / name).write_text(instrument(src.read_text()))
+        except (ValueError, AssertionError, StopIteration) as e:
+            print(f"SKIPPED {name}: {e}")
+            continue
         print(f"instrumented: {name}")
 
 
