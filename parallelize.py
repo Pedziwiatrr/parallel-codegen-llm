@@ -243,11 +243,12 @@ Sequential implementation:
 def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation: dict) -> str:
     """Build the retry prompt with evaluation feedback."""
     lines = []
-    for name, r in evaluation.items():
-        lines.append(f"Input: {name}")
-        if not r["compile_ok"]:
-            lines.append(f"  Compile error:\n{r['compile_stderr']}")
-        else:
+    first = next(iter(evaluation.values()))
+    if not first["compile_ok"]:
+        lines.append(f"Compile error:\n{first['compile_stderr']}")
+    else:
+        for name, r in evaluation.items():
+            lines.append(f"Input: {name}")
             lines.append(f"  TSan clean: {r['tsan_clean']}")
             if not r["tsan_clean"] and r["tsan_stderr"]:
                 lines.append(f"  TSan output:\n{r['tsan_stderr'][:2000]}")
