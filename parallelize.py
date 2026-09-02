@@ -121,6 +121,7 @@ def iteration_rank(evaluation: dict) -> tuple[int, float]:
     total_ms = sum(
         e["parallel_ms"] if e["parallel_ms"] is not None and not e["timed_out"] else float("inf")
         for e in evaluation.values()
+        if e["mode"] == "full"
     )
     return (-severity, total_ms)
 
