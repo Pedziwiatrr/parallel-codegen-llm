@@ -14,7 +14,7 @@ SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
 INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = ["random.txt", "tree.txt", "line.txt", "disconnected.txt"]
-MAX_ITERATIONS = 4
+MAX_ITERATIONS = 8
 NUM_TRIALS = 10
 TIMEOUT_S = 15
 TMP_DIR = Path("/tmp/pgllm")
@@ -76,15 +76,17 @@ def call_model(model_name: str, prompt: str) -> str:
 
 
 # Ordered from most to least severe, used by dominant_failure().
-_OUTCOME_PRIORITY = ["COMPILE_FAIL", "TSAN_RACE", "TIMEOUT", "MISMATCH", "SLOWER", "OK"]
+_OUTCOME_PRIORITY = ["COMPILE_FAIL", "TSAN_RACE", "TSAN_TIMEOUT", "TIMEOUT", "MISMATCH", "SLOWER", "OK"]
 
 
 def compute_outcome(entry: dict) -> str:
     """Classify one graph's result as OK or its worst failure."""
     if not entry["compile_ok"]:
         return "COMPILE_FAIL"
-    if not entry["tsan_clean"]:
+    if "ThreadSanitizer" in entry["tsan_stderr"]:
         return "TSAN_RACE"
+    if entry["tsan_timed_out"]:
+        return "TSAN_TIMEOUT"
     if entry["timed_out"]:
         return "TIMEOUT"
     if not entry["output_matches"]:
@@ -183,6 +185,7 @@ def evaluate(
             "compile_stderr": compile_stderr,
             "tsan_clean": False,
             "tsan_stderr": "",
+            "tsan_timed_out": False,
             "output_matches": False,
             "timed_out": False,
             "parallel_ms": None,
@@ -193,6 +196,7 @@ def evaluate(
             _, tsan_stderr, _, tsan_timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
             entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
             entry["tsan_stderr"] = tsan_stderr
+            entry["tsan_timed_out"] = tsan_timed_out
 
         if compile_ok_bin:
             par_stdout, _, par_ms, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
@@ -201,6 +205,18 @@ def evaluate(
                 sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
             )
             entry["parallel_ms"] = par_ms
+            if not entry["output_matches"] and not timed_out:
+                seq_lines = seq_stdout.splitlines()
+                par_lines = par_stdout.splitlines()
+                missing = sorted(set(seq_lines) - set(par_lines), key=int)
+                extra = set(par_lines) - set(seq_lines)
+                entry["output_diff"] = {
+                    "expected": len(seq_lines),
+                    "received": len(par_lines),
+                    "missing": len(missing),
+                    "extra": len(extra),
+                    "missing_sample": missing[:5],
+                }
 
         entry["outcome"] = compute_outcome(entry)
         results[name] = entry
@@ -235,11 +251,30 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
             lines.append(f"  TSan clean: {r['tsan_clean']}")
             if not r["tsan_clean"] and r["tsan_stderr"]:
                 lines.append(f"  TSan output:\n{r['tsan_stderr'][:2000]}")
-            lines.append(f"  Output matches sequential: {r['output_matches']}")
-            if r["parallel_ms"] is not None:
-                lines.append(f"  Parallel: {r['parallel_ms']:.1f} ms, Sequential: {r['sequential_ms']:.1f} ms")
-                if r["parallel_ms"] > r["sequential_ms"]:
-                    lines.append("  WARNING: parallel is slower than sequential")
+            if r.get("tsan_timed_out"):
+                lines.append(
+                    f"  TSan run exceeded the {TIMEOUT_S} s time limit"
+                    " (possible deadlock or livelock, not a data race report)"
+                )
+            if r["timed_out"]:
+                lines.append(
+                    f"  Timed run exceeded the {TIMEOUT_S} s time limit"
+                    " (possible deadlock or livelock), no output to compare"
+                )
+            else:
+                lines.append(f"  Output matches sequential: {r['output_matches']}")
+                diff = r.get("output_diff")
+                if diff:
+                    lines.append(
+                        f"  Expected {diff['expected']} vertices, got {diff['received']}"
+                        f" ({diff['missing']} missing, {diff['extra']} extra)"
+                    )
+                    if diff["missing_sample"]:
+                        lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
+                if r["parallel_ms"] is not None:
+                    lines.append(f"  Parallel: {r['parallel_ms']:.1f} ms, Sequential: {r['sequential_ms']:.1f} ms")
+                    if r["parallel_ms"] > r["sequential_ms"]:
+                        lines.append("  WARNING: parallel is slower than sequential")
     feedback = "\n".join(lines)
 
     return f"""The following parallel BFS implementation has issues that need to be fixed.
