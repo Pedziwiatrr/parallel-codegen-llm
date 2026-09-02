@@ -50,10 +50,10 @@ MODEL_LABEL = {
     "claude-sonnet-4-6": "Claude Sonnet 4.6",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
 }
-FAILURE_ORDER = ["COMPILE_FAIL", "TSAN_RACE", "TIMEOUT", "MISMATCH", "SLOWER"]
+FAILURE_ORDER = ["COMPILE_FAIL", "TSAN_RACE", "TSAN_TIMEOUT", "TIMEOUT", "MISMATCH", "SLOWER"]
 FAILURE_COLOR = {
-    "COMPILE_FAIL": "#7f7f7f", "TSAN_RACE": "#d62728", "TIMEOUT": "#9467bd",
-    "MISMATCH": "#ff7f0e", "SLOWER": "#1f77b4",
+    "COMPILE_FAIL": "#7f7f7f", "TSAN_RACE": "#d62728", "TSAN_TIMEOUT": "#ff9896",
+    "TIMEOUT": "#9467bd", "MISMATCH": "#ff7f0e", "SLOWER": "#1f77b4",
 }
 
 plt.rcParams.update({
