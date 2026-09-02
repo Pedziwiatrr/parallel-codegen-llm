@@ -13,19 +13,24 @@ int main() {
         adj[v].push_back(u);
     }
     std::vector<bool> visited(N, false);
+    std::vector<int> order;
     std::queue<int> q;
     visited[0] = true;
     q.push(0);
     while (!q.empty()) {
         int curr = q.front();
         q.pop();
-        std::cout << curr << "\n";
+        order.push_back(curr);
         for (int nb : adj[curr]) {
             if (!visited[nb]) {
                 visited[nb] = true;
                 q.push(nb);
             }
         }
+    }
+    // OUTPUT
+    for (int v : order) {
+        std::cout << v << "\n";
     }
     return 0;
 }
