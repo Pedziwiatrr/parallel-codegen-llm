@@ -249,6 +249,28 @@ def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str,
     return data
 
 
+def measure_baseline(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float, dict]]:
+    """measure_sequential with one retry; raises if a timer line is still missing."""
+    for _ in range(2):
+        seq_data = measure_sequential(sequential_binary, inputs)
+        if all(ms is not None and print_ms is not None for _, ms, print_ms, _ in seq_data.values()):
+            return seq_data
+    raise RuntimeError("Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline")
+
+
+def baseline_record(seq_data: dict[str, tuple[str, float, float, dict]]) -> dict:
+    """JSON-friendly copy of a baseline measurement (medians and raw runs, no stdout)."""
+    return {
+        name: {"traversal_ms": ms, "print_ms": print_ms, **runs}
+        for name, (_, ms, print_ms, runs) in seq_data.items()
+    }
+
+
+def baseline_summary(seq_data: dict[str, tuple[str, float, float, dict]]) -> str:
+    """One-line console summary of a baseline measurement."""
+    return ", ".join(f"{name.removesuffix('.txt')} {ms:.1f} ms" for name, (_, ms, _, _) in seq_data.items())
+
+
 def evaluate(
     parallel_cpp_source: str,
     seq_data: dict[str, tuple[str, float, float, dict]],
@@ -348,13 +370,15 @@ def evaluate(
                 seq_lines = seq_stdout.splitlines()
                 par_lines = mismatch_stdout.splitlines()
                 missing = sorted(set(seq_lines) - set(par_lines), key=int)
-                extra = set(par_lines) - set(seq_lines)
+                extra = sorted(set(par_lines) - set(seq_lines))
                 entry["output_diff"] = {
                     "expected": len(seq_lines),
                     "received": len(par_lines),
                     "missing": len(missing),
                     "extra": len(extra),
+                    "duplicates": len(par_lines) - len(set(par_lines)),
                     "missing_sample": missing[:5],
+                    "extra_sample": extra[:5],
                 }
 
         entry["outcome"] = compute_outcome(entry)
@@ -370,7 +394,7 @@ def build_initial_prompt(sequential_code: str) -> str:
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly "// OUTPUT".
+- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly the comment "// OUTPUT" (a comment in the C++ source; the program must not print it).
 - The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
@@ -433,11 +457,13 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
                 diff = r.get("output_diff")
                 if diff:
                     lines.append(
-                        f"  Expected {diff['expected']} vertices, got {diff['received']}"
-                        f" ({diff['missing']} missing, {diff['extra']} extra)"
+                        f"  Expected {diff['expected']} lines, got {diff['received']}"
+                        f" ({diff['missing']} missing, {diff['extra']} extra, {diff['duplicates']} duplicate)"
                     )
                     if diff["missing_sample"]:
                         lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
+                    if diff["extra_sample"]:
+                        lines.append(f"  Example extra lines: {', '.join(repr(x) for x in diff['extra_sample'])}")
                 if r["parallel_ms"] is not None:
                     lines.append(
                         f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
@@ -469,7 +495,7 @@ Evaluation results:
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly "// OUTPUT".
+- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly the comment "// OUTPUT" (a comment in the C++ source; the program must not print it).
 - The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
@@ -576,12 +602,13 @@ def main() -> None:
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
 
-    print(f"Measuring sequential baseline (instrumented BFS region, median of {SEQ_REPS} runs per graph)...")
-    seq_data = measure_sequential(seq_bin, inputs)
-    if any(ms is None or print_ms is None for _, ms, print_ms, _ in seq_data.values()):
-        print("Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline")
+    print(f"Start-up sequential baseline (median of {SEQ_REPS} runs per graph; re-measured before every iteration)...")
+    try:
+        startup_baseline = measure_baseline(seq_bin, inputs)
+    except RuntimeError as e:
+        print(e)
         return
-    for name, (_, ms, print_ms, runs) in seq_data.items():
+    for name, (_, ms, print_ms, runs) in startup_baseline.items():
         print(
             f"  {name}: traversal {ms:.1f} ms (runs {min(runs['traversal']):.1f}-{max(runs['traversal']):.1f}),"
             f" print {print_ms:.1f} ms"
@@ -600,10 +627,7 @@ def main() -> None:
             "graph_n": graph_n,
             "seq_reps": SEQ_REPS,
             "par_reps": PAR_REPS,
-            "sequential_baseline": {
-                name: {"traversal_ms": ms, "print_ms": print_ms, **runs}
-                for name, (_, ms, print_ms, runs) in seq_data.items()
-            },
+            "sequential_baseline_startup": baseline_record(startup_baseline),
             "trials": all_trials,
         }, indent=2))
         return out_path
@@ -631,12 +655,13 @@ def main() -> None:
 
                 try:
                     response = call_model(model, prompt)
+                    seq_data = measure_baseline(seq_bin, inputs)
                 except Exception as e:
-                    print(f"  API error on trial {trial} iteration {iteration}: {e}")
+                    print(f"  Error on trial {trial} iteration {iteration}: {e}")
                     if all_trials:
-                        path = save_results("partial")
-                        print(f"  Partial results saved to {path}")
+                        print(f"  Completed trials are saved in {save_results()}")
                     raise
+                print(f"  baseline: {baseline_summary(seq_data)}")
                 parallel_code = extract_cpp(response)
                 evaluation = evaluate(parallel_code, seq_data, inputs)
 
@@ -644,6 +669,7 @@ def main() -> None:
                     "iteration": iteration,
                     "prompt": prompt,
                     "response": response,
+                    "baseline": baseline_record(seq_data),
                     "evaluation": evaluation,
                 })
 
@@ -688,8 +714,7 @@ def main() -> None:
                 trial_record["best_iteration"] = best_iteration
                 trial_record["best_outcome"] = best_outcome
             all_trials.append(trial_record)
-
-        save_results()
+            save_results()  # incremental: the run file always holds every completed trial
 
     # Per-trial status log
     print(f"\n{'='*50}")
