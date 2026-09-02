@@ -2,6 +2,7 @@ import json
 import os
 import statistics
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +11,12 @@ import anthropic
 from dotenv import load_dotenv
 from google import genai
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scaling"))
+from instrument import instrument
+
+import gen_graphs
+
 SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
-INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
 INPUT_FILES = [
     ("random.txt", "full"),
@@ -20,9 +25,10 @@ INPUT_FILES = [
     ("disconnected.txt", "correctness_only"),
 ]
 INPUT_MODES = dict(INPUT_FILES)
+SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 8
 NUM_TRIALS = 10
-TIMEOUT_S = 15
+TIMEOUT_S = 60
 TMP_DIR = Path("/tmp/pgllm")
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
@@ -82,13 +88,18 @@ def call_model(model_name: str, prompt: str) -> str:
 
 
 # Ordered from most to least severe, used by dominant_failure().
-_OUTCOME_PRIORITY = ["COMPILE_FAIL", "TSAN_RACE", "TSAN_TIMEOUT", "TIMEOUT", "MISMATCH", "SLOWER", "OK"]
+_OUTCOME_PRIORITY = [
+    "COMPILE_FAIL", "INSTRUMENT_FAIL", "TSAN_RACE", "TSAN_TIMEOUT",
+    "TIMEOUT", "MISMATCH", "SLOWER", "OK",
+]
 
 
 def compute_outcome(entry: dict) -> str:
     """Classify one graph's result as OK or its worst failure."""
     if not entry["compile_ok"]:
         return "COMPILE_FAIL"
+    if not entry["instrument_ok"]:
+        return "INSTRUMENT_FAIL"
     if "ThreadSanitizer" in entry["tsan_stderr"]:
         return "TSAN_RACE"
     if entry["tsan_timed_out"]:
@@ -97,12 +108,15 @@ def compute_outcome(entry: dict) -> str:
         return "TIMEOUT"
     if not entry["output_matches"]:
         return "MISMATCH"
-    if (
-        entry["mode"] == "full"
-        and entry["parallel_ms"] is not None
-        and entry["parallel_ms"] > entry["sequential_ms"]
-    ):
-        return "SLOWER"
+    if entry["mode"] == "full" and entry["parallel_ms"] is None:
+        return "INSTRUMENT_FAIL"
+    if entry["mode"] == "full":
+        speedup = (
+            entry["sequential_ms"] / entry["parallel_ms"]
+            if entry["parallel_ms"] > 0 else float("inf")
+        )
+        if speedup < entry["speedup_threshold"]:
+            return "SLOWER"
     return "OK"
 
 
@@ -169,12 +183,23 @@ def run_binary(binary: Path, input_file: Path, timeout_s: int) -> tuple[str, str
         return "", "", float(timeout_s * 1000), True
 
 
+def parse_bench_ms(stderr: str) -> float | None:
+    """Extract the BENCH_MS value printed by an instrumented binary."""
+    for line in stderr.splitlines():
+        if line.startswith("BENCH_MS "):
+            try:
+                return float(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
 def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float]]:
-    """Run the sequential binary once per input; return {name: (stdout, ms)}."""
+    """Run the instrumented sequential binary once per input; return {name: (stdout, bench ms)}."""
     data = {}
     for inp in inputs:
-        stdout, _, ms, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
-        data[inp.name] = (stdout, ms)
+        stdout, stderr, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
+        data[inp.name] = (stdout, parse_bench_ms(stderr))
     return data
 
 
@@ -191,10 +216,22 @@ def evaluate(
     parallel_tsan = TMP_DIR / "parallel_tsan"
     parallel_bin = TMP_DIR / "parallel"
 
-    compile_ok_tsan, compile_stderr_tsan = compile_cpp(parallel_src, parallel_tsan, tsan=True)
-    compile_ok_bin, compile_stderr_bin = compile_cpp(parallel_src, parallel_bin, tsan=False)
-    compile_ok = compile_ok_tsan and compile_ok_bin
-    compile_stderr = compile_stderr_tsan or compile_stderr_bin
+    compile_ok, compile_stderr = compile_cpp(parallel_src, parallel_tsan, tsan=True)
+
+    instrument_ok = False
+    instrument_error = ""
+    instrument_stderr = ""
+    if compile_ok:
+        try:
+            instrumented_source = instrument(parallel_cpp_source)
+        except Exception:
+            instrument_error = "pattern_mismatch"
+        else:
+            instr_src = TMP_DIR / "parallel_instr.cpp"
+            instr_src.write_text(instrumented_source)
+            instrument_ok, instrument_stderr = compile_cpp(instr_src, parallel_bin, tsan=False)
+            if not instrument_ok:
+                instrument_error = "instrumented_compile_fail"
 
     results = {}
     for inp in inputs:
@@ -203,8 +240,12 @@ def evaluate(
 
         entry: dict = {
             "mode": INPUT_MODES[name],
+            "speedup_threshold": SPEEDUP_THRESHOLDS.get(name),
             "compile_ok": compile_ok,
             "compile_stderr": compile_stderr,
+            "instrument_ok": instrument_ok,
+            "instrument_error": instrument_error,
+            "instrument_stderr": instrument_stderr,
             "tsan_clean": False,
             "tsan_stderr": "",
             "tsan_timed_out": False,
@@ -214,19 +255,19 @@ def evaluate(
             "sequential_ms": seq_ms,
         }
 
-        if compile_ok_tsan:
+        if compile_ok:
             _, tsan_stderr, _, tsan_timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
             entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
             entry["tsan_stderr"] = tsan_stderr
             entry["tsan_timed_out"] = tsan_timed_out
 
-        if compile_ok_bin:
-            par_stdout, _, par_ms, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+        if instrument_ok:
+            par_stdout, par_stderr, _, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
             entry["timed_out"] = timed_out
             entry["output_matches"] = (
                 sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
             )
-            entry["parallel_ms"] = par_ms
+            entry["parallel_ms"] = float(TIMEOUT_S * 1000) if timed_out else parse_bench_ms(par_stderr)
             if not entry["output_matches"] and not timed_out:
                 seq_lines = seq_stdout.splitlines()
                 par_lines = par_stdout.splitlines()
@@ -268,6 +309,18 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
     first = next(iter(evaluation.values()))
     if not first["compile_ok"]:
         lines.append(f"Compile error:\n{first['compile_stderr']}")
+    elif not first["instrument_ok"]:
+        if first["instrument_error"] == "pattern_mismatch":
+            lines.append(
+                "The harness could not insert its timing code into the program."
+                " Keep the structure of the sequential reference: read all edges in main"
+                ' inside a for loop containing "std::cin >> u >> v", and end main with "return 0;".'
+            )
+        else:
+            lines.append(
+                "The program stopped compiling after the harness inserted its timing code."
+                f" Compile error:\n{first['instrument_stderr']}"
+            )
     else:
         for name, r in evaluation.items():
             lines.append(f"Input: {name}")
@@ -295,9 +348,17 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
                     if diff["missing_sample"]:
                         lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
                 if r["parallel_ms"] is not None:
-                    lines.append(f"  Parallel: {r['parallel_ms']:.1f} ms, Sequential: {r['sequential_ms']:.1f} ms")
-                    if r["mode"] == "full" and r["parallel_ms"] > r["sequential_ms"]:
-                        lines.append("  WARNING: parallel is slower than sequential")
+                    lines.append(
+                        f"  Timed region (BFS + output): parallel {r['parallel_ms']:.1f} ms,"
+                        f" sequential {r['sequential_ms']:.1f} ms"
+                    )
+                    if r["mode"] == "full":
+                        speedup = (
+                            r["sequential_ms"] / r["parallel_ms"] if r["parallel_ms"] > 0 else float("inf")
+                        )
+                        lines.append(f"  Speedup: {speedup:.2f}x (required: >= {r['speedup_threshold']:.2f}x)")
+                        if speedup < r["speedup_threshold"]:
+                            lines.append("  WARNING: below the required speedup threshold")
     feedback = "\n".join(lines)
 
     return f"""The following parallel BFS implementation has issues that need to be fixed.
@@ -384,27 +445,34 @@ def main() -> None:
     """Run all trials for every model and save results."""
     load_dotenv()
 
-    INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    graph_n = int(sys.argv[1]) if len(sys.argv) > 1 else gen_graphs.DEFAULT_N
+    inputs_dir = gen_graphs.output_dir_for(graph_n)
+
+    inputs_dir.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(exist_ok=True)
 
     for name, _ in INPUT_FILES:
-        if not (INPUTS_DIR / name).exists():
-            import gen_graphs
-            gen_graphs.main()
+        if not (inputs_dir / name).exists():
+            gen_graphs.main(graph_n)
             break
 
+    sequential_code = SEQUENTIAL_CPP.read_text()
     seq_bin = TMP_DIR / "sequential"
-    ok, stderr = compile_cpp(SEQUENTIAL_CPP, seq_bin, tsan=False)
+    seq_instr_src = TMP_DIR / "sequential_instr.cpp"
+    seq_instr_src.write_text(instrument(sequential_code))
+    ok, stderr = compile_cpp(seq_instr_src, seq_bin, tsan=False)
     if not ok:
-        print(f"Failed to compile sequential reference: {stderr}")
+        print(f"Failed to compile instrumented sequential reference: {stderr}")
         return
 
-    sequential_code = SEQUENTIAL_CPP.read_text()
-    inputs = [INPUTS_DIR / name for name, _ in INPUT_FILES]
+    inputs = [inputs_dir / name for name, _ in INPUT_FILES]
 
-    print("Measuring sequential baseline (once per graph)...")
+    print("Measuring sequential baseline (instrumented BFS region, once per graph)...")
     seq_data = measure_sequential(seq_bin, inputs)
+    if any(ms is None for _, ms in seq_data.values()):
+        print("Failed to read BENCH_MS from the sequential baseline")
+        return
     for name, (_, ms) in seq_data.items():
         print(f"  {name}: {ms:.1f} ms")
 
@@ -418,6 +486,7 @@ def main() -> None:
             "models": MODELS,
             "num_trials": NUM_TRIALS,
             "max_iterations": MAX_ITERATIONS,
+            "graph_n": graph_n,
             "trials": all_trials,
         }, indent=2))
         return out_path
