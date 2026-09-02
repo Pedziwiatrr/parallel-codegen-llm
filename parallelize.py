@@ -105,6 +105,16 @@ def dominant_failure(evaluation: dict) -> str:
     return "OK"
 
 
+def iteration_rank(evaluation: dict) -> tuple[int, float]:
+    """Sort key for the best iteration so far: lower is better."""
+    severity = _OUTCOME_PRIORITY.index(dominant_failure(evaluation))
+    total_ms = sum(
+        e["parallel_ms"] if e["parallel_ms"] is not None else float("inf")
+        for e in evaluation.values()
+    )
+    return (-severity, total_ms)
+
+
 def extract_cpp(text: str) -> str:
     """Extract the C++ code block from a model response."""
     start = text.find("```cpp")
@@ -414,6 +424,9 @@ def main() -> None:
             parallel_code = ""
             prompt = build_initial_prompt(sequential_code)
             trial_success = False
+            best_iteration = None
+            best_rank = None
+            best_outcome = None
 
             for iteration in range(1, MAX_ITERATIONS + 1):
                 print(f"\n=== Iteration {iteration} ===")
@@ -435,6 +448,12 @@ def main() -> None:
                     "response": response,
                     "evaluation": evaluation,
                 })
+
+                rank = iteration_rank(evaluation)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_iteration = iteration
+                    best_outcome = dominant_failure(evaluation)
 
                 all_ok = all(
                     r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
@@ -471,6 +490,9 @@ def main() -> None:
             }
             if not trial_success and last_eval:
                 trial_record["failure_type"] = dominant_failure(last_eval)
+            if not trial_success and best_iteration is not None:
+                trial_record["best_iteration"] = best_iteration
+                trial_record["best_outcome"] = best_outcome
             all_trials.append(trial_record)
 
         save_results()
