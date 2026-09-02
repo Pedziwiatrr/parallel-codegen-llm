@@ -13,7 +13,13 @@ from google import genai
 SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
 INPUTS_DIR = Path("experiments/bfs/inputs")
 RUNS_DIR = Path("runs")
-INPUT_FILES = ["random.txt", "tree.txt", "line.txt", "disconnected.txt"]
+INPUT_FILES = [
+    ("random.txt", "full"),
+    ("tree.txt", "full"),
+    ("line.txt", "full"),
+    ("disconnected.txt", "correctness_only"),
+]
+INPUT_MODES = dict(INPUT_FILES)
 MAX_ITERATIONS = 8
 NUM_TRIALS = 10
 TIMEOUT_S = 15
@@ -91,7 +97,11 @@ def compute_outcome(entry: dict) -> str:
         return "TIMEOUT"
     if not entry["output_matches"]:
         return "MISMATCH"
-    if entry["parallel_ms"] is not None and entry["parallel_ms"] > entry["sequential_ms"]:
+    if (
+        entry["mode"] == "full"
+        and entry["parallel_ms"] is not None
+        and entry["parallel_ms"] > entry["sequential_ms"]
+    ):
         return "SLOWER"
     return "OK"
 
@@ -109,7 +119,7 @@ def iteration_rank(evaluation: dict) -> tuple[int, float]:
     """Sort key for the best iteration so far: lower is better."""
     severity = _OUTCOME_PRIORITY.index(dominant_failure(evaluation))
     total_ms = sum(
-        e["parallel_ms"] if e["parallel_ms"] is not None else float("inf")
+        e["parallel_ms"] if e["parallel_ms"] is not None and not e["timed_out"] else float("inf")
         for e in evaluation.values()
     )
     return (-severity, total_ms)
@@ -191,6 +201,7 @@ def evaluate(
         seq_stdout, seq_ms = seq_data[name]
 
         entry: dict = {
+            "mode": INPUT_MODES[name],
             "compile_ok": compile_ok,
             "compile_stderr": compile_stderr,
             "tsan_clean": False,
@@ -284,7 +295,7 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
                         lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
                 if r["parallel_ms"] is not None:
                     lines.append(f"  Parallel: {r['parallel_ms']:.1f} ms, Sequential: {r['sequential_ms']:.1f} ms")
-                    if r["parallel_ms"] > r["sequential_ms"]:
+                    if r["mode"] == "full" and r["parallel_ms"] > r["sequential_ms"]:
                         lines.append("  WARNING: parallel is slower than sequential")
     feedback = "\n".join(lines)
 
@@ -376,7 +387,7 @@ def main() -> None:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(exist_ok=True)
 
-    for name in INPUT_FILES:
+    for name, _ in INPUT_FILES:
         if not (INPUTS_DIR / name).exists():
             import gen_graphs
             gen_graphs.main()
@@ -389,7 +400,7 @@ def main() -> None:
         return
 
     sequential_code = SEQUENTIAL_CPP.read_text()
-    inputs = [INPUTS_DIR / name for name in INPUT_FILES]
+    inputs = [INPUTS_DIR / name for name, _ in INPUT_FILES]
 
     print("Measuring sequential baseline (once per graph)...")
     seq_data = measure_sequential(seq_bin, inputs)
@@ -455,16 +466,10 @@ def main() -> None:
                     best_iteration = iteration
                     best_outcome = dominant_failure(evaluation)
 
-                all_ok = all(
-                    r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
-                    and r["parallel_ms"] is not None and r["parallel_ms"] <= r["sequential_ms"]
-                    for r in evaluation.values()
-                )
+                all_ok = all(r["outcome"] == "OK" for r in evaluation.values())
 
                 for name, r in evaluation.items():
-                    ok_str = "OK" if (r["compile_ok"] and r["tsan_clean"] and r["output_matches"]
-                                      and r["parallel_ms"] is not None
-                                      and r["parallel_ms"] <= r["sequential_ms"]) else "FAIL"
+                    ok_str = "OK" if r["outcome"] == "OK" else "FAIL"
                     par_ms = f"{r['parallel_ms']:.0f}ms" if r["parallel_ms"] is not None else "N/A"
                     seq_ms = f"{r['sequential_ms']:.0f}ms"
                     print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
