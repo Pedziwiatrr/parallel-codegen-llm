@@ -29,7 +29,9 @@ INPUT_MODES = dict(INPUT_FILES)
 SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 8
 NUM_TRIALS = 10
-TIMEOUT_S = 60
+TIMEOUT_S = 60  # per single run of a binary
+SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
+PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
@@ -220,18 +222,36 @@ def stdout_before_marker(source: str) -> bool:
     return _STDOUT_RE.search(prefix) is not None
 
 
-def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float]]:
-    """Run the instrumented sequential binary once per input; return {name: (stdout, bench ms, print ms)}."""
+def median_or_none(values: list) -> float | None:
+    """Median of a list of timings; None if the list is empty or any measurement is missing."""
+    if not values or any(v is None for v in values):
+        return None
+    return float(statistics.median(values))
+
+
+def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float, dict]]:
+    """Run the instrumented sequential binary SEQ_REPS times per input.
+
+    Returns {name: (stdout, median bench ms, median print ms, {"traversal": [...], "print": [...]})}.
+    """
     data = {}
     for inp in inputs:
-        stdout, stderr, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
-        data[inp.name] = (stdout, parse_bench_ms(stderr), parse_bench_ms(stderr, "BENCH_PRINT_MS"))
+        stdout = ""
+        traversal, prints = [], []
+        for rep in range(SEQ_REPS):
+            out, stderr, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
+            if rep == 0:
+                stdout = out
+            traversal.append(parse_bench_ms(stderr))
+            prints.append(parse_bench_ms(stderr, "BENCH_PRINT_MS"))
+        runs = {"traversal": traversal, "print": prints}
+        data[inp.name] = (stdout, median_or_none(traversal), median_or_none(prints), runs)
     return data
 
 
 def evaluate(
     parallel_cpp_source: str,
-    seq_data: dict[str, tuple[str, float, float]],
+    seq_data: dict[str, tuple[str, float, float, dict]],
     inputs: list[Path],
 ) -> dict:
     """Compile a generated source and check it on every graph against the sequential reference."""
@@ -267,7 +287,7 @@ def evaluate(
     results = {}
     for inp in inputs:
         name = inp.name
-        seq_stdout, seq_ms, seq_print_ms = seq_data[name]
+        seq_stdout, seq_ms, seq_print_ms, _ = seq_data[name]
 
         entry: dict = {
             "mode": INPUT_MODES[name],
@@ -288,6 +308,8 @@ def evaluate(
             "sequential_print_ms": seq_print_ms,
             "print_excess_ms": None,
             "parallel_scored_ms": None,
+            "parallel_ms_runs": [],
+            "print_ms_runs": [],
         }
 
         if compile_ok:
@@ -297,23 +319,34 @@ def evaluate(
             entry["tsan_timed_out"] = tsan_timed_out
 
         if instrument_ok:
-            par_stdout, par_stderr, _, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+            seq_sorted = sorted(seq_stdout.splitlines())
+            timed_out = False
+            matches = True
+            mismatch_stdout = ""
+            for _ in range(PAR_REPS):
+                par_stdout, par_stderr, _, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+                if timed_out:
+                    break
+                entry["parallel_ms_runs"].append(parse_bench_ms(par_stderr))
+                entry["print_ms_runs"].append(parse_bench_ms(par_stderr, "BENCH_PRINT_MS"))
+                if matches and sorted(par_stdout.splitlines()) != seq_sorted:
+                    matches = False
+                    mismatch_stdout = par_stdout
             entry["timed_out"] = timed_out
-            entry["output_matches"] = (
-                sorted(par_stdout.splitlines()) == sorted(seq_stdout.splitlines()) and not timed_out
-            )
-            entry["parallel_ms"] = float(TIMEOUT_S * 1000) if timed_out else parse_bench_ms(par_stderr)
+            entry["output_matches"] = matches and not timed_out
             if timed_out:
+                entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
             else:
-                entry["print_ms"] = parse_bench_ms(par_stderr, "BENCH_PRINT_MS")
+                entry["parallel_ms"] = median_or_none(entry["parallel_ms_runs"])
+                entry["print_ms"] = median_or_none(entry["print_ms_runs"])
                 if entry["print_ms"] is not None:
                     entry["print_excess_ms"] = max(0.0, entry["print_ms"] - seq_print_ms)
             if entry["parallel_ms"] is not None and entry["print_excess_ms"] is not None:
                 entry["parallel_scored_ms"] = entry["parallel_ms"] + entry["print_excess_ms"]
             if not entry["output_matches"] and not timed_out:
                 seq_lines = seq_stdout.splitlines()
-                par_lines = par_stdout.splitlines()
+                par_lines = mismatch_stdout.splitlines()
                 missing = sorted(set(seq_lines) - set(par_lines), key=int)
                 extra = set(par_lines) - set(seq_lines)
                 entry["output_diff"] = {
@@ -543,13 +576,16 @@ def main() -> None:
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
 
-    print("Measuring sequential baseline (instrumented BFS region, once per graph)...")
+    print(f"Measuring sequential baseline (instrumented BFS region, median of {SEQ_REPS} runs per graph)...")
     seq_data = measure_sequential(seq_bin, inputs)
-    if any(ms is None or print_ms is None for _, ms, print_ms in seq_data.values()):
+    if any(ms is None or print_ms is None for _, ms, print_ms, _ in seq_data.values()):
         print("Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline")
         return
-    for name, (_, ms, print_ms) in seq_data.items():
-        print(f"  {name}: traversal {ms:.1f} ms, print {print_ms:.1f} ms")
+    for name, (_, ms, print_ms, runs) in seq_data.items():
+        print(
+            f"  {name}: traversal {ms:.1f} ms (runs {min(runs['traversal']):.1f}-{max(runs['traversal']):.1f}),"
+            f" print {print_ms:.1f} ms"
+        )
 
     run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     all_trials = []
@@ -562,6 +598,12 @@ def main() -> None:
             "num_trials": NUM_TRIALS,
             "max_iterations": MAX_ITERATIONS,
             "graph_n": graph_n,
+            "seq_reps": SEQ_REPS,
+            "par_reps": PAR_REPS,
+            "sequential_baseline": {
+                name: {"traversal_ms": ms, "print_ms": print_ms, **runs}
+                for name, (_, ms, print_ms, runs) in seq_data.items()
+            },
             "trials": all_trials,
         }, indent=2))
         return out_path
