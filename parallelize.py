@@ -30,7 +30,7 @@ SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 8
 NUM_TRIALS = 10
 TIMEOUT_S = 60
-TMP_DIR = Path("/tmp/pgllm")
+TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 
 
@@ -235,7 +235,7 @@ def evaluate(
     inputs: list[Path],
 ) -> dict:
     """Compile a generated source and check it on every graph against the sequential reference."""
-    TMP_DIR.mkdir(exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     parallel_src = TMP_DIR / "parallel.cpp"
     parallel_src.write_text(parallel_cpp_source)
 
@@ -525,7 +525,7 @@ def main() -> None:
 
     inputs_dir.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    TMP_DIR.mkdir(exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
 
     for name, _ in INPUT_FILES:
         if not (inputs_dir / name).exists():
