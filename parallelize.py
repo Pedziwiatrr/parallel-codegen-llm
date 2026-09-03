@@ -34,6 +34,7 @@ SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
+PROMPT_VERSION = 2
 
 
 def _call_gemini(model_name: str, prompt: str) -> str:
@@ -92,8 +93,15 @@ def call_model(model_name: str, prompt: str) -> str:
 
 # Ordered from most to least severe, used by dominant_failure().
 _OUTCOME_PRIORITY = [
-    "COMPILE_FAIL", "INSTRUMENT_FAIL", "TSAN_RACE", "TSAN_TIMEOUT",
-    "TIMEOUT", "MISMATCH", "SLOWER", "OK",
+    "COMPILE_FAIL",
+    "INSTRUMENT_FAIL",
+    "TSAN_RACE",
+    "TSAN_TIMEOUT",
+    "TIMEOUT",
+    "SKIPPED",
+    "MISMATCH",
+    "SLOWER",
+    "OK",
 ]
 
 
@@ -111,6 +119,8 @@ def compute_outcome(entry: dict) -> str:
         return "COMPILE_FAIL"
     if not entry["instrument_ok"]:
         return "INSTRUMENT_FAIL"
+    if entry.get("skipped") == "earlier_timeout":
+        return "SKIPPED"
     if "ThreadSanitizer" in entry["tsan_stderr"]:
         return "TSAN_RACE"
     if entry["tsan_timed_out"]:
@@ -141,7 +151,9 @@ def iteration_rank(evaluation: dict) -> tuple[int, float]:
     """Sort key for the best iteration so far: lower is better."""
     severity = _OUTCOME_PRIORITY.index(dominant_failure(evaluation))
     total_ms = sum(
-        e["parallel_scored_ms"] if e["parallel_scored_ms"] is not None and not e["timed_out"] else float("inf")
+        e["parallel_scored_ms"]
+        if e["parallel_scored_ms"] is not None and not e["timed_out"]
+        else float("inf")
         for e in evaluation.values()
         if e["mode"] == "full"
     )
@@ -173,7 +185,9 @@ def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, st
     return result.returncode == 0, result.stderr
 
 
-def run_binary(binary: Path, input_file: Path, timeout_s: int) -> tuple[str, str, float, bool]:
+def run_binary(
+    binary: Path, input_file: Path, timeout_s: int
+) -> tuple[str, str, float, bool]:
     """Run a binary on an input file and time it."""
     try:
         with open(input_file) as f:
@@ -229,7 +243,9 @@ def median_or_none(values: list) -> float | None:
     return float(statistics.median(values))
 
 
-def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float, dict]]:
+def measure_sequential(
+    sequential_binary: Path, inputs: list[Path]
+) -> dict[str, tuple[str, float, float, dict]]:
     """Run the instrumented sequential binary SEQ_REPS times per input.
 
     Returns {name: (stdout, median bench ms, median print ms, {"traversal": [...], "print": [...]})}.
@@ -245,17 +261,29 @@ def measure_sequential(sequential_binary: Path, inputs: list[Path]) -> dict[str,
             traversal.append(parse_bench_ms(stderr))
             prints.append(parse_bench_ms(stderr, "BENCH_PRINT_MS"))
         runs = {"traversal": traversal, "print": prints}
-        data[inp.name] = (stdout, median_or_none(traversal), median_or_none(prints), runs)
+        data[inp.name] = (
+            stdout,
+            median_or_none(traversal),
+            median_or_none(prints),
+            runs,
+        )
     return data
 
 
-def measure_baseline(sequential_binary: Path, inputs: list[Path]) -> dict[str, tuple[str, float, float, dict]]:
+def measure_baseline(
+    sequential_binary: Path, inputs: list[Path]
+) -> dict[str, tuple[str, float, float, dict]]:
     """measure_sequential with one retry; raises if a timer line is still missing."""
     for _ in range(2):
         seq_data = measure_sequential(sequential_binary, inputs)
-        if all(ms is not None and print_ms is not None for _, ms, print_ms, _ in seq_data.values()):
+        if all(
+            ms is not None and print_ms is not None
+            for _, ms, print_ms, _ in seq_data.values()
+        ):
             return seq_data
-    raise RuntimeError("Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline")
+    raise RuntimeError(
+        "Failed to read BENCH_MS/BENCH_PRINT_MS from the sequential baseline"
+    )
 
 
 def baseline_record(seq_data: dict[str, tuple[str, float, float, dict]]) -> dict:
@@ -268,7 +296,10 @@ def baseline_record(seq_data: dict[str, tuple[str, float, float, dict]]) -> dict
 
 def baseline_summary(seq_data: dict[str, tuple[str, float, float, dict]]) -> str:
     """One-line console summary of a baseline measurement."""
-    return ", ".join(f"{name.removesuffix('.txt')} {ms:.1f} ms" for name, (_, ms, _, _) in seq_data.items())
+    return ", ".join(
+        f"{name.removesuffix('.txt')} {ms:.1f} ms"
+        for name, (_, ms, _, _) in seq_data.items()
+    )
 
 
 def evaluate(
@@ -302,11 +333,14 @@ def evaluate(
             else:
                 instr_src = TMP_DIR / "parallel_instr.cpp"
                 instr_src.write_text(instrumented_source)
-                instrument_ok, instrument_stderr = compile_cpp(instr_src, parallel_bin, tsan=False)
+                instrument_ok, instrument_stderr = compile_cpp(
+                    instr_src, parallel_bin, tsan=False
+                )
                 if not instrument_ok:
                     instrument_error = "instrumented_compile_fail"
 
     results = {}
+    timeout_seen = False  # after the first timeout in an iteration the remaining graphs are not run
     for inp in inputs:
         name = inp.name
         seq_stdout, seq_ms, seq_print_ms, _ = seq_data[name]
@@ -332,29 +366,46 @@ def evaluate(
             "parallel_scored_ms": None,
             "parallel_ms_runs": [],
             "print_ms_runs": [],
+            # "tsan_timeout": timed runs skipped because this graph's TSan run timed out;
+            # "earlier_timeout": graph not run at all because an earlier graph timed out
+            "skipped": None,
         }
 
-        if compile_ok:
-            _, tsan_stderr, _, tsan_timed_out = run_binary(parallel_tsan, inp, TIMEOUT_S)
-            entry["tsan_clean"] = "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
+        if timeout_seen:
+            entry["skipped"] = "earlier_timeout"
+        elif compile_ok:
+            _, tsan_stderr, _, tsan_timed_out = run_binary(
+                parallel_tsan, inp, TIMEOUT_S
+            )
+            entry["tsan_clean"] = (
+                "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
+            )
             entry["tsan_stderr"] = tsan_stderr
             entry["tsan_timed_out"] = tsan_timed_out
+            if tsan_timed_out:
+                entry["skipped"] = "tsan_timeout"
+                timeout_seen = True
 
-        if instrument_ok:
+        if instrument_ok and entry["skipped"] is None:
             seq_sorted = sorted(seq_stdout.splitlines())
             timed_out = False
             matches = True
             mismatch_stdout = ""
             for _ in range(PAR_REPS):
-                par_stdout, par_stderr, _, timed_out = run_binary(parallel_bin, inp, TIMEOUT_S)
+                par_stdout, par_stderr, _, timed_out = run_binary(
+                    parallel_bin, inp, TIMEOUT_S
+                )
                 if timed_out:
                     break
                 entry["parallel_ms_runs"].append(parse_bench_ms(par_stderr))
-                entry["print_ms_runs"].append(parse_bench_ms(par_stderr, "BENCH_PRINT_MS"))
+                entry["print_ms_runs"].append(
+                    parse_bench_ms(par_stderr, "BENCH_PRINT_MS")
+                )
                 if matches and sorted(par_stdout.splitlines()) != seq_sorted:
                     matches = False
                     mismatch_stdout = par_stdout
             entry["timed_out"] = timed_out
+            timeout_seen = timeout_seen or timed_out
             entry["output_matches"] = matches and not timed_out
             if timed_out:
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
@@ -363,9 +414,16 @@ def evaluate(
                 entry["parallel_ms"] = median_or_none(entry["parallel_ms_runs"])
                 entry["print_ms"] = median_or_none(entry["print_ms_runs"])
                 if entry["print_ms"] is not None:
-                    entry["print_excess_ms"] = max(0.0, entry["print_ms"] - seq_print_ms)
-            if entry["parallel_ms"] is not None and entry["print_excess_ms"] is not None:
-                entry["parallel_scored_ms"] = entry["parallel_ms"] + entry["print_excess_ms"]
+                    entry["print_excess_ms"] = max(
+                        0.0, entry["print_ms"] - seq_print_ms
+                    )
+            if (
+                entry["parallel_ms"] is not None
+                and entry["print_excess_ms"] is not None
+            ):
+                entry["parallel_scored_ms"] = (
+                    entry["parallel_ms"] + entry["print_excess_ms"]
+                )
             if not entry["output_matches"] and not timed_out:
                 seq_lines = seq_stdout.splitlines()
                 par_lines = mismatch_stdout.splitlines()
@@ -387,9 +445,38 @@ def evaluate(
     return results
 
 
-def build_initial_prompt(sequential_code: str) -> str:
+def graph_sizes(inputs: list[Path]) -> dict[str, tuple[int, int]]:
+    """{file name: (N, M)} read from the first line of every input graph."""
+    sizes = {}
+    for inp in inputs:
+        with open(inp) as f:
+            n, m = f.readline().split()
+        sizes[inp.name] = (int(n), int(m))
+    return sizes
+
+
+def hardware_threads() -> int:
+    """CPUs this process may run on (honours taskset, unlike std::thread::hardware_concurrency())."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def test_setup_text(sizes: dict[str, tuple[int, int]], threads: int) -> str:
+    """The 'Test setup' section shared by the initial and the refine prompt."""
+    graphs = "; ".join(f"{name} N={n} M={m}" for name, (n, m) in sizes.items())
+    return (
+        f"- The test machine has {threads} hardware threads available to the program.\n"
+        f"- The program is run on these graphs (N vertices, M undirected edges): {graphs}."
+    )
+
+
+def build_initial_prompt(sequential_code: str, setup: str) -> str:
     """Build the first prompt asking for a parallel BFS."""
     return f"""You are an expert C++ programmer. Parallelize the following BFS implementation using std::thread.
+
+Test setup:
+{setup}
 
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
@@ -406,8 +493,98 @@ Sequential implementation:
 ```"""
 
 
-def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation: dict) -> str:
-    """Build the retry prompt with evaluation feedback."""
+def describe_results(evaluation: dict) -> list[str]:
+    """Per-graph feedback lines for an evaluation whose program compiled and was instrumented."""
+    lines = []
+    for name, r in evaluation.items():
+        lines.append(f"Input: {name}")
+        if r.get("skipped") == "earlier_timeout":
+            lines.append(
+                "  Not run: an earlier graph in this evaluation exceeded the time limit"
+            )
+            continue
+        lines.append(f"  TSan clean: {r['tsan_clean']}")
+        if not r["tsan_clean"] and r["tsan_stderr"]:
+            lines.append(f"  TSan output:\n{r['tsan_stderr'][:2000]}")
+        if r.get("tsan_timed_out"):
+            lines.append(
+                f"  TSan run exceeded the {TIMEOUT_S} s time limit"
+                " (possible deadlock or livelock, not a data race report)"
+            )
+        if r.get("skipped") == "tsan_timeout":
+            lines.append("  Timed run skipped because the TSan run did not finish")
+        elif r["timed_out"]:
+            lines.append(
+                f"  Timed run exceeded the {TIMEOUT_S} s time limit"
+                " (possible deadlock or livelock), no output to compare"
+            )
+        else:
+            lines.append(f"  Output matches sequential: {r['output_matches']}")
+            diff = r.get("output_diff")
+            if diff:
+                lines.append(
+                    f"  Expected {diff['expected']} lines, got {diff['received']}"
+                    f" ({diff['missing']} missing, {diff['extra']} extra, {diff['duplicates']} duplicate)"
+                )
+                if diff["missing_sample"]:
+                    lines.append(
+                        f"  Example missing vertices: {', '.join(diff['missing_sample'])}"
+                    )
+                if diff["extra_sample"]:
+                    lines.append(
+                        f"  Example extra lines: {', '.join(repr(x) for x in diff['extra_sample'])}"
+                    )
+            if r["parallel_ms"] is not None:
+                lines.append(
+                    f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
+                    f" sequential {r['sequential_ms']:.1f} ms"
+                )
+                if r["print_excess_ms"]:
+                    lines.append(
+                        f"  Output section: parallel {r['print_ms']:.1f} ms,"
+                        f" sequential {r['sequential_print_ms']:.1f} ms;"
+                        f" the excess {r['print_excess_ms']:.1f} ms is added to the parallel time"
+                    )
+            if r["mode"] == "full":
+                speedup = speedup_of(r)
+                if speedup is None:
+                    lines.append(
+                        "  Harness timing output missing: main must finish by reaching its final return 0;"
+                    )
+                else:
+                    lines.append(
+                        f"  Speedup: {speedup:.2f}x (required: >= {r['speedup_threshold']:.2f}x)"
+                    )
+                    if speedup < r["speedup_threshold"]:
+                        lines.append("  WARNING: below the required speedup threshold")
+    return lines
+
+
+def has_timeout(evaluation: dict) -> bool:
+    """True if the TSan run or the timed run of any graph exceeded the time limit."""
+    return any(r["tsan_timed_out"] or r["timed_out"] for r in evaluation.values())
+
+
+def finished_everywhere(evaluation: dict) -> bool:
+    """True if the program compiled, was instrumented and ran to completion on every graph."""
+    first = next(iter(evaluation.values()))
+    return bool(first["compile_ok"] and first["instrument_ok"]) and not has_timeout(
+        evaluation
+    )
+
+
+def build_refine_prompt(
+    sequential_code: str,
+    previous_parallel: str,
+    evaluation: dict,
+    setup: str,
+    best: tuple[int, dict] | None = None,
+) -> str:
+    """Build the retry prompt with evaluation feedback.
+
+    best: (iteration, evaluation) of the best earlier iteration of this trial. Pass it when the
+    current attempt timed out, so the model learns that an earlier version ran to completion.
+    """
     lines = []
     first = next(iter(evaluation.values()))
     if not first["compile_ok"]:
@@ -437,60 +614,24 @@ def build_refine_prompt(sequential_code: str, previous_parallel: str, evaluation
                 f" Compile error:\n{first['instrument_stderr']}"
             )
     else:
-        for name, r in evaluation.items():
-            lines.append(f"Input: {name}")
-            lines.append(f"  TSan clean: {r['tsan_clean']}")
-            if not r["tsan_clean"] and r["tsan_stderr"]:
-                lines.append(f"  TSan output:\n{r['tsan_stderr'][:2000]}")
-            if r.get("tsan_timed_out"):
-                lines.append(
-                    f"  TSan run exceeded the {TIMEOUT_S} s time limit"
-                    " (possible deadlock or livelock, not a data race report)"
-                )
-            if r["timed_out"]:
-                lines.append(
-                    f"  Timed run exceeded the {TIMEOUT_S} s time limit"
-                    " (possible deadlock or livelock), no output to compare"
-                )
-            else:
-                lines.append(f"  Output matches sequential: {r['output_matches']}")
-                diff = r.get("output_diff")
-                if diff:
-                    lines.append(
-                        f"  Expected {diff['expected']} lines, got {diff['received']}"
-                        f" ({diff['missing']} missing, {diff['extra']} extra, {diff['duplicates']} duplicate)"
-                    )
-                    if diff["missing_sample"]:
-                        lines.append(f"  Example missing vertices: {', '.join(diff['missing_sample'])}")
-                    if diff["extra_sample"]:
-                        lines.append(f"  Example extra lines: {', '.join(repr(x) for x in diff['extra_sample'])}")
-                if r["parallel_ms"] is not None:
-                    lines.append(
-                        f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
-                        f" sequential {r['sequential_ms']:.1f} ms"
-                    )
-                    if r["print_excess_ms"]:
-                        lines.append(
-                            f"  Output section: parallel {r['print_ms']:.1f} ms,"
-                            f" sequential {r['sequential_print_ms']:.1f} ms;"
-                            f" the excess {r['print_excess_ms']:.1f} ms is added to the parallel time"
-                        )
-                if r["mode"] == "full":
-                    speedup = speedup_of(r)
-                    if speedup is None:
-                        lines.append(
-                            "  Harness timing output missing: main must finish by reaching its final return 0;"
-                        )
-                    else:
-                        lines.append(f"  Speedup: {speedup:.2f}x (required: >= {r['speedup_threshold']:.2f}x)")
-                        if speedup < r["speedup_threshold"]:
-                            lines.append("  WARNING: below the required speedup threshold")
+        lines.extend(describe_results(evaluation))
+    if best is not None:
+        best_iteration, best_evaluation = best
+        lines.append("")
+        lines.append(
+            "This attempt did not finish within the time limit. An earlier version of this program"
+            f" (attempt {best_iteration}) did run to completion on every graph, with these results:"
+        )
+        lines.extend(describe_results(best_evaluation))
     feedback = "\n".join(lines)
 
     return f"""The following parallel BFS implementation has issues that need to be fixed.
 
 Evaluation results:
 {feedback}
+
+Test setup:
+{setup}
 
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
@@ -530,9 +671,15 @@ def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
         per_model[model] = {
             "num_trials": len(trials),
             "successes": len(successes),
-            "success_rate": round(100 * len(successes) / len(trials), 1) if trials else 0.0,
-            "mean_iter_to_success": round(statistics.mean(iter_list), 2) if iter_list else None,
-            "median_iter_to_success": float(statistics.median(iter_list)) if iter_list else None,
+            "success_rate": round(100 * len(successes) / len(trials), 1)
+            if trials
+            else 0.0,
+            "mean_iter_to_success": round(statistics.mean(iter_list), 2)
+            if iter_list
+            else None,
+            "median_iter_to_success": float(statistics.median(iter_list))
+            if iter_list
+            else None,
             "failure_types": failure_counts,
         }
 
@@ -552,28 +699,43 @@ def print_summary_table(summary: dict) -> None:
         f"{'Model':<{col_w}} {'n':>5} {'Success':>9} "
         f"{'Mean.it':>8} {'Med.iter':>9}  Failure types"
     )
-    print(f"\n{'='*width}")
+    print(f"\n{'=' * width}")
     print("RESULTS SUMMARY")
-    print(f"{'='*width}")
+    print(f"{'=' * width}")
     print(hdr)
     print("-" * width)
     for model, s in summary["per_model"].items():
-        mean_s = f"{s['mean_iter_to_success']:.2f}" if s["mean_iter_to_success"] is not None else "N/A"
-        median_s = f"{s['median_iter_to_success']:.1f}" if s["median_iter_to_success"] is not None else "N/A"
-        ft_str = ", ".join(
-            f"{k}:{v}" for k, v in sorted(s["failure_types"].items(), key=lambda x: -x[1])
-        ) or "-"
+        mean_s = (
+            f"{s['mean_iter_to_success']:.2f}"
+            if s["mean_iter_to_success"] is not None
+            else "N/A"
+        )
+        median_s = (
+            f"{s['median_iter_to_success']:.1f}"
+            if s["median_iter_to_success"] is not None
+            else "N/A"
+        )
+        ft_str = (
+            ", ".join(
+                f"{k}:{v}"
+                for k, v in sorted(s["failure_types"].items(), key=lambda x: -x[1])
+            )
+            or "-"
+        )
         print(
             f"{model:<{col_w}} {s['num_trials']:>5} {s['success_rate']:>8.1f}%"
             f" {mean_s:>8} {median_s:>9}  {ft_str}"
         )
-    print(f"{'='*width}")
+    print(f"{'=' * width}")
 
 
 def main() -> None:
     """Run all trials for every model and save results."""
     load_dotenv()
-    required = {"GEMINI_API_KEY" if m.startswith("gemini") else "ANTHROPIC_API_KEY" for m in MODELS}
+    required = {
+        "GEMINI_API_KEY" if m.startswith("gemini") else "ANTHROPIC_API_KEY"
+        for m in MODELS
+    }
     missing = sorted(k for k in required if not os.environ.get(k))
     if missing:
         print(f"Missing API key(s) in .env: {', '.join(missing)}")
@@ -601,8 +763,13 @@ def main() -> None:
         return
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
+    hw_threads = hardware_threads()
+    setup = test_setup_text(graph_sizes(inputs), hw_threads)
+    print(f"Test setup given to the models:\n{setup}")
 
-    print(f"Start-up sequential baseline (median of {SEQ_REPS} runs per graph; re-measured before every iteration)...")
+    print(
+        f"Start-up sequential baseline (median of {SEQ_REPS} runs per graph; re-measured before every iteration)..."
+    )
     try:
         startup_baseline = measure_baseline(seq_bin, inputs)
     except RuntimeError as e:
@@ -620,31 +787,39 @@ def main() -> None:
     def save_results(label: str = "") -> Path:
         suffix = f"_{label}" if label else ""
         out_path = RUNS_DIR / f"{run_ts}{suffix}.json"
-        out_path.write_text(json.dumps({
-            "models": MODELS,
-            "num_trials": NUM_TRIALS,
-            "max_iterations": MAX_ITERATIONS,
-            "graph_n": graph_n,
-            "seq_reps": SEQ_REPS,
-            "par_reps": PAR_REPS,
-            "sequential_baseline_startup": baseline_record(startup_baseline),
-            "trials": all_trials,
-        }, indent=2))
+        out_path.write_text(
+            json.dumps(
+                {
+                    "models": MODELS,
+                    "num_trials": NUM_TRIALS,
+                    "max_iterations": MAX_ITERATIONS,
+                    "graph_n": graph_n,
+                    "prompt_version": PROMPT_VERSION,
+                    "hardware_threads": hw_threads,
+                    "skip_after_timeout": True,
+                    "seq_reps": SEQ_REPS,
+                    "par_reps": PAR_REPS,
+                    "sequential_baseline_startup": baseline_record(startup_baseline),
+                    "trials": all_trials,
+                },
+                indent=2,
+            )
+        )
         return out_path
 
     for model in MODELS:
-        print(f"\n{'#'*50}")
+        print(f"\n{'#' * 50}")
         print(f"MODEL: {model}")
-        print(f"{'#'*50}")
+        print(f"{'#' * 50}")
 
         for trial in range(1, NUM_TRIALS + 1):
-            print(f"\n{'='*50}")
+            print(f"\n{'=' * 50}")
             print(f"TRIAL {trial}/{NUM_TRIALS}  [{model}]")
-            print(f"{'='*50}")
+            print(f"{'=' * 50}")
 
             history = []
             parallel_code = ""
-            prompt = build_initial_prompt(sequential_code)
+            prompt = build_initial_prompt(sequential_code, setup)
             trial_success = False
             best_iteration = None
             best_rank = None
@@ -665,13 +840,15 @@ def main() -> None:
                 parallel_code = extract_cpp(response)
                 evaluation = evaluate(parallel_code, seq_data, inputs)
 
-                history.append({
-                    "iteration": iteration,
-                    "prompt": prompt,
-                    "response": response,
-                    "baseline": baseline_record(seq_data),
-                    "evaluation": evaluation,
-                })
+                history.append(
+                    {
+                        "iteration": iteration,
+                        "prompt": prompt,
+                        "response": response,
+                        "baseline": baseline_record(seq_data),
+                        "evaluation": evaluation,
+                    }
+                )
 
                 rank = iteration_rank(evaluation)
                 if best_rank is None or rank < best_rank:
@@ -683,22 +860,41 @@ def main() -> None:
 
                 for name, r in evaluation.items():
                     ok_str = "OK" if r["outcome"] == "OK" else "FAIL"
-                    par_ms = f"{r['parallel_scored_ms']:.0f}ms" if r["parallel_scored_ms"] is not None else "N/A"
+                    par_ms = (
+                        f"{r['parallel_scored_ms']:.0f}ms"
+                        if r["parallel_scored_ms"] is not None
+                        else "N/A"
+                    )
+                    if r["skipped"]:
+                        par_ms = "skipped"
                     if r["print_excess_ms"]:
                         par_ms += f"(+{r['print_excess_ms']:.0f} print)"
                     seq_ms = f"{r['sequential_ms']:.0f}ms"
-                    print(f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}")
+                    print(
+                        f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}"
+                    )
 
                 if all_ok:
-                    print(f"Trial {trial}: All checks passed in {iteration} iteration(s).")
+                    print(
+                        f"Trial {trial}: All checks passed in {iteration} iteration(s)."
+                    )
                     trial_success = True
                     break
 
                 if iteration < MAX_ITERATIONS:
-                    prompt = build_refine_prompt(sequential_code, parallel_code, evaluation)
+                    best = None
+                    if has_timeout(evaluation) and best_iteration != iteration:
+                        best_evaluation = history[best_iteration - 1]["evaluation"]
+                        if finished_everywhere(best_evaluation):
+                            best = (best_iteration, best_evaluation)
+                    prompt = build_refine_prompt(
+                        sequential_code, parallel_code, evaluation, setup, best
+                    )
 
             if not trial_success:
-                print(f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations.")
+                print(
+                    f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations."
+                )
 
             last_eval = history[-1]["evaluation"] if history else {}
             trial_record: dict = {
@@ -717,9 +913,9 @@ def main() -> None:
             save_results()  # incremental: the run file always holds every completed trial
 
     # Per-trial status log
-    print(f"\n{'='*50}")
+    print(f"\n{'=' * 50}")
     print("TRIAL LOG")
-    print(f"{'='*50}")
+    print(f"{'=' * 50}")
     for model in MODELS:
         print(f"\n  {model}")
         for t in (x for x in all_trials if x["model"] == model):
