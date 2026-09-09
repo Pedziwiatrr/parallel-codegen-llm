@@ -27,7 +27,7 @@ INPUT_FILES = [
 ]
 INPUT_MODES = dict(INPUT_FILES)
 SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
-MAX_ITERATIONS = 8
+MAX_ITERATIONS = 6
 NUM_TRIALS = 10
 TIMEOUT_S = 60  # per single run of a binary
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
