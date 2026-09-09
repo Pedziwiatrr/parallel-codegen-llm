@@ -1,0 +1,49 @@
+{
+  "models": [
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-4-6",
+    "gemini-2.5-flash"
+  ],
+  "num_trials_per_model": 10,
+  "max_iterations": 6,
+  "per_model": {
+    "claude-haiku-4-5-20251001": {
+      "num_trials": 10,
+      "successes": 0,
+      "success_rate": 0.0,
+      "mean_iter_to_success": null,
+      "median_iter_to_success": null,
+      "failure_types": {
+        "TSAN_TIMEOUT": 6,
+        "COMPILE_FAIL": 1,
+        "TIMEOUT": 2,
+        "SLOWER": 1
+      }
+    },
+    "claude-sonnet-4-6": {
+      "num_trials": 10,
+      "successes": 0,
+      "success_rate": 0.0,
+      "mean_iter_to_success": null,
+      "median_iter_to_success": null,
+      "failure_types": {
+        "SLOWER": 7,
+        "TSAN_TIMEOUT": 2,
+        "MISMATCH": 1
+      }
+    },
+    "gemini-2.5-flash": {
+      "num_trials": 10,
+      "successes": 0,
+      "success_rate": 0.0,
+      "mean_iter_to_success": null,
+      "median_iter_to_success": null,
+      "failure_types": {
+        "TSAN_TIMEOUT": 3,
+        "COMPILE_FAIL": 1,
+        "SLOWER": 4,
+        "INSTRUMENT_FAIL": 2
+      }
+    }
+  }
+}
