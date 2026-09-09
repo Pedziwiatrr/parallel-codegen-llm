@@ -67,9 +67,10 @@ def _call_claude(model_name: str, prompt: str) -> str:
             message = client.messages.create(
                 model=model_name,
                 max_tokens=8192,
+                thinking={"type": "disabled"},  # no model thinks in this protocol; Opus 5 would by default
                 messages=[{"role": "user", "content": prompt}],
             )
-            return message.content[0].text
+            return next(b.text for b in message.content if b.type == "text")
         except Exception as e:
             if attempt == 4:
                 raise
