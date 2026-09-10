@@ -35,8 +35,12 @@ SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 6
 NUM_TRIALS = 10
 TIMEOUT_S = 60  # per single run of a binary
-API_TIMEOUT_S = 300  # per model API call; a timeout is retried like a transient API error
-MEMORY_LIMIT_GB = 8  # per benchmark process; a runaway allocation dies instead of hanging the machine
+API_TIMEOUT_S = (
+    300  # per model API call; a timeout is retried like a transient API error
+)
+MEMORY_LIMIT_GB = (
+    8  # per benchmark process; a runaway allocation dies instead of hanging the machine
+)
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
@@ -83,14 +87,17 @@ def _call_gemini(model_name: str, prompt: str) -> str:
 def _call_claude(model_name: str, prompt: str) -> str:
     """Call Claude with retries on transient API errors and timeouts."""
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).with_options(
-        timeout=API_TIMEOUT_S, max_retries=0  # the loop below is the only retry policy
+        timeout=API_TIMEOUT_S,
+        max_retries=0,  # the loop below is the only retry policy
     )
     for attempt in range(5):
         try:
             message = client.messages.create(
                 model=model_name,
                 max_tokens=8192,
-                thinking={"type": "disabled"},  # no model thinks in this protocol; Opus 5 would by default
+                thinking={
+                    "type": "disabled"
+                },  # no model thinks in this protocol; Opus 5 would by default
                 messages=[{"role": "user", "content": prompt}],
             )
             return next(b.text for b in message.content if b.type == "text")
@@ -99,7 +106,8 @@ def _call_claude(model_name: str, prompt: str) -> str:
                 raise
             code = getattr(e, "status_code", None)
             if code not in (429, 503, 529) and not isinstance(
-                e, anthropic.APIConnectionError  # includes APITimeoutError
+                e,
+                anthropic.APIConnectionError,  # includes APITimeoutError
             ):
                 raise
             wait = 30 * (attempt + 1)
@@ -232,7 +240,9 @@ def _looks_like_oom(returncode: int, stderr: str) -> bool:
     """True when a child died because it ran out of memory."""
     if returncode == 0:
         return False
-    if returncode == -9:  # SIGKILL, which is how the kernel out-of-memory killer terminates a process
+    if (
+        returncode == -9
+    ):  # SIGKILL, which is how the kernel out-of-memory killer terminates a process
         return True
     low = stderr.lower()
     return any(sig in low for sig in _OOM_SIGNATURES)
@@ -504,9 +514,7 @@ def evaluate(
                 abort_seen, abort_reason = True, "oom"
             elif timed_out:
                 abort_seen, abort_reason = True, "timeout"
-            entry["output_matches"] = (
-                matches and not timed_out and not entry["oom"]
-            )
+            entry["output_matches"] = matches and not timed_out and not entry["oom"]
             if timed_out:
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
@@ -613,9 +621,7 @@ def describe_results(evaluation: dict) -> list[str]:
                 if r["skipped"] == "earlier_oom"
                 else "exceeded the time limit"
             )
-            lines.append(
-                f"  Not run: an earlier graph in this evaluation {reason}"
-            )
+            lines.append(f"  Not run: an earlier graph in this evaluation {reason}")
             continue
         lines.append(f"  TSan clean: {r['tsan_clean']}")
         if not r["tsan_clean"] and r["tsan_stderr"]:
@@ -633,9 +639,7 @@ def describe_results(evaluation: dict) -> list[str]:
         if r.get("skipped") == "tsan_timeout":
             lines.append("  Timed run skipped because the TSan run did not finish")
         elif r.get("skipped") == "tsan_oom":
-            lines.append(
-                "  Timed run skipped because the TSan run ran out of memory"
-            )
+            lines.append("  Timed run skipped because the TSan run ran out of memory")
         elif r.get("oom") == "timed_run":
             lines.append(
                 f"  Timed run exceeded the {MEMORY_LIMIT_GB} GB memory limit and was killed"
@@ -726,9 +730,9 @@ def build_refine_prompt(
             lines.append(
                 "The harness could not insert its timing code into the program."
                 " Keep the structure of the sequential reference: read all edges in main"
-                ' inside a for loop containing "std::cin >> u >> v", put exactly one line'
-                ' containing exactly "// OUTPUT" before the printing section, and end main'
-                ' with "return 0;".'
+                ' inside a for loop containing "std::cin >> u >> v", put a line containing'
+                ' exactly "// OUTPUT" directly before the section that prints the result,'
+                ' and end main with "return 0;".'
             )
         elif first["instrument_error"] == "stdout_before_marker":
             lines.append(
@@ -967,7 +971,9 @@ def main() -> None:
                 except Exception as e:
                     # Retries exhausted: end this trial as API_ERROR, keep the run going.
                     api_error = f"{type(e).__name__}: {e}"
-                    print(f"  API error on trial {trial} iteration {iteration}: {api_error}")
+                    print(
+                        f"  API error on trial {trial} iteration {iteration}: {api_error}"
+                    )
                     break
                 try:
                     seq_data = measure_baseline(seq_bin, inputs)
@@ -1034,7 +1040,9 @@ def main() -> None:
                     )
 
             if api_error is not None:
-                print(f"Trial {trial}: Aborted after an API error ({len(history)} iteration(s) kept).")
+                print(
+                    f"Trial {trial}: Aborted after an API error ({len(history)} iteration(s) kept)."
+                )
             elif not trial_success:
                 print(
                     f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations."
