@@ -1,7 +1,7 @@
 import shutil
 from pathlib import Path
 
-from instrument_common import INCLUDES, find_read_loop_end
+from instrument_common import INCLUDES, find_read_loop_end, strip_comments
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -23,14 +23,22 @@ END_LINES = [
 
 def instrument(text: str) -> str:
     lines = text.splitlines()
+    code = strip_comments(lines)  # anchors other than the marker must not match inside a comment
 
-    last_include = max(i for i, l in enumerate(lines) if l.startswith("#include"))
+    last_include = max(i for i, l in enumerate(code) if l.lstrip().startswith("#include"))
     read_end = find_read_loop_end(lines)
+    last_return = max(i for i, l in enumerate(code) if l.strip() == "return 0;")
+    # A program may carry several markers, typically one on an early-exit path and one before the
+    # real printing section. Take the last marker that precedes the final "return 0;".
     markers = [i for i, l in enumerate(lines) if l.strip() == OUTPUT_MARKER]
-    if len(markers) != 1:
-        raise ValueError(f"expected exactly one {OUTPUT_MARKER} marker, found {len(markers)}")
-    marker = markers[0]
-    last_return = max(i for i, l in enumerate(lines) if l.strip() == "return 0;")
+    if not markers:
+        raise ValueError(f"no {OUTPUT_MARKER} marker found")
+    candidates = [i for i in markers if read_end < i < last_return]
+    if not candidates:
+        raise ValueError(
+            f"no {OUTPUT_MARKER} marker between the edge-reading loop and the final return"
+        )
+    marker = candidates[-1]
     assert last_include < read_end < marker < last_return
 
     out = []
