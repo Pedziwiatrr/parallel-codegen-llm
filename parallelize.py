@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import signal
 import statistics
 import subprocess
 import sys
@@ -233,7 +232,7 @@ def _looks_like_oom(returncode: int, stderr: str) -> bool:
     """True when a child died because it ran out of memory."""
     if returncode == 0:
         return False
-    if returncode == -signal.SIGKILL:  # the kernel out-of-memory killer
+    if returncode == -9:  # SIGKILL, which is how the kernel out-of-memory killer terminates a process
         return True
     low = stderr.lower()
     return any(sig in low for sig in _OOM_SIGNATURES)
@@ -511,6 +510,8 @@ def evaluate(
             if timed_out:
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
+            elif entry["oom"]:
+                pass  # a partial median would misrepresent a run that never finished
             else:
                 entry["parallel_ms"] = median_or_none(entry["parallel_ms_runs"])
                 entry["print_ms"] = median_or_none(entry["print_ms_runs"])
