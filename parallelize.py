@@ -1,12 +1,18 @@
 import json
 import os
 import re
+import signal
 import statistics
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+try:  # Linux only; on Windows this module is imported just to analyse run files
+    import resource
+except ImportError:  # pragma: no cover
+    resource = None
 
 import anthropic
 from dotenv import load_dotenv
@@ -31,6 +37,7 @@ MAX_ITERATIONS = 6
 NUM_TRIALS = 10
 TIMEOUT_S = 60  # per single run of a binary
 API_TIMEOUT_S = 300  # per model API call; a timeout is retried like a transient API error
+MEMORY_LIMIT_GB = 8  # per benchmark process; a runaway allocation dies instead of hanging the machine
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
@@ -117,6 +124,7 @@ _OUTCOME_PRIORITY = [
     "INSTRUMENT_FAIL",
     "TSAN_RACE",
     "TSAN_TIMEOUT",
+    "OOM",
     "TIMEOUT",
     "SKIPPED",
     "MISMATCH",
@@ -139,8 +147,11 @@ def compute_outcome(entry: dict) -> str:
         return "COMPILE_FAIL"
     if not entry["instrument_ok"]:
         return "INSTRUMENT_FAIL"
-    if entry.get("skipped") == "earlier_timeout":
+    if entry.get("skipped") in ("earlier_timeout", "earlier_oom"):
         return "SKIPPED"
+    # Before the race check: a sanitizer out-of-memory abort also prints "ThreadSanitizer".
+    if entry.get("oom"):
+        return "OOM"
     if "ThreadSanitizer" in entry["tsan_stderr"]:
         return "TSAN_RACE"
     if entry["tsan_timed_out"]:
@@ -205,10 +216,56 @@ def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, st
     return result.returncode == 0, result.stderr
 
 
+# Stderr fragments left by a process that died for lack of memory rather than a logic error.
+_OOM_SIGNATURES = (
+    "std::bad_alloc",
+    "bad_array_new_length",
+    "cannot allocate memory",
+    "out of memory",
+    "hard rss limit exhausted",  # sanitizer resident-set cap
+    "exceeds maximum supported size",  # sanitizer single-allocation cap
+    "failed to allocate",  # sanitizer could not map its shadow memory
+    "allocator is terminating the process",
+)
+
+
+def _looks_like_oom(returncode: int, stderr: str) -> bool:
+    """True when a child died because it ran out of memory."""
+    if returncode == 0:
+        return False
+    if returncode == -signal.SIGKILL:  # the kernel out-of-memory killer
+        return True
+    low = stderr.lower()
+    return any(sig in low for sig in _OOM_SIGNATURES)
+
+
+def _limit_address_space() -> None:
+    """Child-side hook: cap this process at MEMORY_LIMIT_GB of address space."""
+    limit = MEMORY_LIMIT_GB * 1024**3
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
 def run_binary(
-    binary: Path, input_file: Path, timeout_s: int
-) -> tuple[str, str, float, bool]:
-    """Run a binary on an input file and time it."""
+    binary: Path, input_file: Path, timeout_s: int, tsan: bool = False
+) -> tuple[str, str, float, bool, bool]:
+    """Run a binary on an input file and time it, capped at MEMORY_LIMIT_GB of memory.
+
+    A plain binary is capped with RLIMIT_AS. A ThreadSanitizer binary cannot be: it reserves tens of
+    terabytes of address space for its shadow memory and fails at start-up under any RLIMIT_AS or
+    RLIMIT_DATA, so it is capped by the sanitizer's own allocator and resident-set limits instead.
+    Returns (stdout, stderr, duration_ms, timed_out, out_of_memory).
+    """
+    env = None
+    preexec = None
+    if tsan:
+        env = dict(os.environ)
+        env["TSAN_OPTIONS"] = (
+            f"max_allocation_size_mb={MEMORY_LIMIT_GB * 1024 // 2}"
+            f":hard_rss_limit_mb={MEMORY_LIMIT_GB * 1024}"
+        )
+    elif resource is not None:
+        preexec = _limit_address_space
+
     try:
         with open(input_file) as f:
             t0 = time.perf_counter()
@@ -218,11 +275,14 @@ def run_binary(
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
+                env=env,
+                preexec_fn=preexec,
             )
         duration_ms = (time.perf_counter() - t0) * 1000
-        return result.stdout, result.stderr, duration_ms, False
+        oom = _looks_like_oom(result.returncode, result.stderr)
+        return result.stdout, result.stderr, duration_ms, False, oom
     except subprocess.TimeoutExpired:
-        return "", "", float(timeout_s * 1000), True
+        return "", "", float(timeout_s * 1000), True, False
 
 
 def parse_bench_ms(stderr: str, tag: str = "BENCH_MS") -> float | None:
@@ -275,7 +335,7 @@ def measure_sequential(
         stdout = ""
         traversal, prints = [], []
         for rep in range(SEQ_REPS):
-            out, stderr, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
+            out, stderr, _, _, _ = run_binary(sequential_binary, inp, TIMEOUT_S)
             if rep == 0:
                 stdout = out
             traversal.append(parse_bench_ms(stderr))
@@ -360,7 +420,9 @@ def evaluate(
                     instrument_error = "instrumented_compile_fail"
 
     results = {}
-    timeout_seen = False  # after the first timeout in an iteration the remaining graphs are not run
+    # After the first timeout or out-of-memory kill in an iteration the remaining graphs are not run.
+    abort_seen = False
+    abort_reason = ""
     for inp in inputs:
         name = inp.name
         seq_stdout, seq_ms, seq_print_ms, _ = seq_data[name]
@@ -386,25 +448,36 @@ def evaluate(
             "parallel_scored_ms": None,
             "parallel_ms_runs": [],
             "print_ms_runs": [],
-            # "tsan_timeout": timed runs skipped because this graph's TSan run timed out;
-            # "earlier_timeout": graph not run at all because an earlier graph timed out
+            # "tsan_timeout" / "tsan_oom": timed runs skipped because this graph's TSan run
+            # timed out or ran out of memory; "earlier_timeout" / "earlier_oom": graph not run
+            # at all because an earlier graph did
             "skipped": None,
+            # "tsan_run" / "timed_run": which run exceeded MEMORY_LIMIT_GB, if any
+            "oom": None,
         }
 
-        if timeout_seen:
-            entry["skipped"] = "earlier_timeout"
+        if abort_seen:
+            entry["skipped"] = (
+                "earlier_oom" if abort_reason == "oom" else "earlier_timeout"
+            )
         elif compile_ok:
-            _, tsan_stderr, _, tsan_timed_out = run_binary(
-                parallel_tsan, inp, TIMEOUT_S
+            _, tsan_stderr, _, tsan_timed_out, tsan_oom = run_binary(
+                parallel_tsan, inp, TIMEOUT_S, tsan=True
             )
             entry["tsan_clean"] = (
-                "ThreadSanitizer" not in tsan_stderr and not tsan_timed_out
+                "ThreadSanitizer" not in tsan_stderr
+                and not tsan_timed_out
+                and not tsan_oom
             )
             entry["tsan_stderr"] = tsan_stderr
             entry["tsan_timed_out"] = tsan_timed_out
-            if tsan_timed_out:
+            if tsan_oom:
+                entry["oom"] = "tsan_run"
+                entry["skipped"] = "tsan_oom"
+                abort_seen, abort_reason = True, "oom"
+            elif tsan_timed_out:
                 entry["skipped"] = "tsan_timeout"
-                timeout_seen = True
+                abort_seen, abort_reason = True, "timeout"
 
         if instrument_ok and entry["skipped"] is None:
             seq_sorted = sorted(seq_stdout.splitlines())
@@ -412,9 +485,12 @@ def evaluate(
             matches = True
             mismatch_stdout = ""
             for _ in range(PAR_REPS):
-                par_stdout, par_stderr, _, timed_out = run_binary(
+                par_stdout, par_stderr, _, timed_out, par_oom = run_binary(
                     parallel_bin, inp, TIMEOUT_S
                 )
+                if par_oom:
+                    entry["oom"] = "timed_run"
+                    break
                 if timed_out:
                     break
                 entry["parallel_ms_runs"].append(parse_bench_ms(par_stderr))
@@ -425,8 +501,13 @@ def evaluate(
                     matches = False
                     mismatch_stdout = par_stdout
             entry["timed_out"] = timed_out
-            timeout_seen = timeout_seen or timed_out
-            entry["output_matches"] = matches and not timed_out
+            if entry["oom"]:
+                abort_seen, abort_reason = True, "oom"
+            elif timed_out:
+                abort_seen, abort_reason = True, "timeout"
+            entry["output_matches"] = (
+                matches and not timed_out and not entry["oom"]
+            )
             if timed_out:
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
@@ -444,7 +525,7 @@ def evaluate(
                 entry["parallel_scored_ms"] = (
                     entry["parallel_ms"] + entry["print_excess_ms"]
                 )
-            if not entry["output_matches"] and not timed_out:
+            if not entry["output_matches"] and not timed_out and not entry["oom"]:
                 seq_lines = seq_stdout.splitlines()
                 par_lines = mismatch_stdout.splitlines()
                 missing = sorted(set(seq_lines) - set(par_lines), key=int)
@@ -525,9 +606,14 @@ def describe_results(evaluation: dict) -> list[str]:
     lines = []
     for name, r in evaluation.items():
         lines.append(f"Input: {name}")
-        if r.get("skipped") == "earlier_timeout":
+        if r.get("skipped") in ("earlier_timeout", "earlier_oom"):
+            reason = (
+                f"exceeded the {MEMORY_LIMIT_GB} GB memory limit"
+                if r["skipped"] == "earlier_oom"
+                else "exceeded the time limit"
+            )
             lines.append(
-                "  Not run: an earlier graph in this evaluation exceeded the time limit"
+                f"  Not run: an earlier graph in this evaluation {reason}"
             )
             continue
         lines.append(f"  TSan clean: {r['tsan_clean']}")
@@ -538,8 +624,23 @@ def describe_results(evaluation: dict) -> list[str]:
                 f"  TSan run exceeded the {TIMEOUT_S} s time limit"
                 " (possible deadlock or livelock, not a data race report)"
             )
+        if r.get("oom") == "tsan_run":
+            lines.append(
+                f"  TSan run exceeded the {MEMORY_LIMIT_GB} GB memory limit and was killed"
+                " (the sequential reference needs well under 1 GB on these graphs)"
+            )
         if r.get("skipped") == "tsan_timeout":
             lines.append("  Timed run skipped because the TSan run did not finish")
+        elif r.get("skipped") == "tsan_oom":
+            lines.append(
+                "  Timed run skipped because the TSan run ran out of memory"
+            )
+        elif r.get("oom") == "timed_run":
+            lines.append(
+                f"  Timed run exceeded the {MEMORY_LIMIT_GB} GB memory limit and was killed"
+                " (the sequential reference needs well under 1 GB on these graphs),"
+                " no output to compare"
+            )
         elif r["timed_out"]:
             lines.append(
                 f"  Timed run exceeded the {TIMEOUT_S} s time limit"
@@ -587,15 +688,18 @@ def describe_results(evaluation: dict) -> list[str]:
     return lines
 
 
-def has_timeout(evaluation: dict) -> bool:
-    """True if the TSan run or the timed run of any graph exceeded the time limit."""
-    return any(r["tsan_timed_out"] or r["timed_out"] for r in evaluation.values())
+def has_abort(evaluation: dict) -> bool:
+    """True if any graph hit the time limit or the memory limit."""
+    return any(
+        r["tsan_timed_out"] or r["timed_out"] or r.get("oom")
+        for r in evaluation.values()
+    )
 
 
 def finished_everywhere(evaluation: dict) -> bool:
     """True if the program compiled, was instrumented and ran to completion on every graph."""
     first = next(iter(evaluation.values()))
-    return bool(first["compile_ok"] and first["instrument_ok"]) and not has_timeout(
+    return bool(first["compile_ok"] and first["instrument_ok"]) and not has_abort(
         evaluation
     )
 
@@ -824,6 +928,7 @@ def main() -> None:
                     "prompt_version": PROMPT_VERSION,
                     "hardware_threads": hw_threads,
                     "skip_after_timeout": True,
+                    "memory_limit_gb": MEMORY_LIMIT_GB,
                     "seq_reps": SEQ_REPS,
                     "par_reps": PAR_REPS,
                     "sequential_baseline_startup": baseline_record(startup_baseline),
@@ -901,6 +1006,8 @@ def main() -> None:
                     )
                     if r["skipped"]:
                         par_ms = "skipped"
+                    if r["oom"]:
+                        par_ms = "OOM"
                     if r["print_excess_ms"]:
                         par_ms += f"(+{r['print_excess_ms']:.0f} print)"
                     seq_ms = f"{r['sequential_ms']:.0f}ms"
@@ -917,7 +1024,7 @@ def main() -> None:
 
                 if iteration < MAX_ITERATIONS:
                     best = None
-                    if has_timeout(evaluation) and best_iteration != iteration:
+                    if has_abort(evaluation) and best_iteration != iteration:
                         best_evaluation = history[best_iteration - 1]["evaluation"]
                         if finished_everywhere(best_evaluation):
                             best = (best_iteration, best_evaluation)
