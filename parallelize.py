@@ -129,6 +129,7 @@ def call_model(model_name: str, prompt: str) -> str:
 _OUTCOME_PRIORITY = [
     "COMPILE_FAIL",
     "INSTRUMENT_FAIL",
+    "NO_TIMING",
     "TSAN_RACE",
     "TSAN_TIMEOUT",
     "OOM",
@@ -170,7 +171,8 @@ def compute_outcome(entry: dict) -> str:
     if entry["mode"] == "full":
         speedup = speedup_of(entry)
         if speedup is None:
-            return "INSTRUMENT_FAIL"
+            # The program ran and matched, but printed no BENCH_MS line: nothing to score.
+            return "NO_TIMING"
         if speedup < entry["speedup_threshold"]:
             return "SLOWER"
     return "OK"
@@ -682,7 +684,10 @@ def describe_results(evaluation: dict) -> list[str]:
                 speedup = speedup_of(r)
                 if speedup is None:
                     lines.append(
-                        "  Harness timing output missing: main must finish by reaching its final return 0;"
+                        "  The output was correct but the run could not be timed: the harness"
+                        " timing line never appeared. main must reach its own final"
+                        ' "return 0;" after the printing section; do not call exit(),'
+                        " _exit() or abort(), and do not return from main anywhere else."
                     )
                 else:
                     lines.append(
