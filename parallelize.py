@@ -34,7 +34,7 @@ SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3
 
 
 def _call_gemini(model_name: str, prompt: str) -> str:
@@ -478,6 +478,13 @@ def build_initial_prompt(sequential_code: str, setup: str) -> str:
 
 Test setup:
 {setup}
+
+Guidelines for parallel graph algorithms:
+- Match the number of worker threads to the amount of work; small frontiers should be processed by a single thread.
+- Start a thread pool once and reuse it across levels; never create threads per level.
+- On hot paths, prefer spinning on an atomic for short waits over condition variables; waking a sleeping thread costs tens of microseconds.
+- Use one synchronization point per level in level-synchronous algorithms.
+- Build the next frontier in place in a shared array by reserving blocks with an atomic counter, instead of merging per-thread buffers.
 
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
