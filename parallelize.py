@@ -30,6 +30,7 @@ SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 6
 NUM_TRIALS = 10
 TIMEOUT_S = 60  # per single run of a binary
+API_TIMEOUT_S = 300  # per model API call; a timeout is retried like a transient API error
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
@@ -37,9 +38,23 @@ MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 PROMPT_VERSION = 3
 
 
+def _is_timeout(e: Exception) -> bool:
+    """True for client-side timeouts and connection failures of either SDK (transient, worth a retry)."""
+    name = type(e).__name__.lower()
+    return (
+        isinstance(e, TimeoutError)
+        or "timeout" in name
+        or "connecterror" in name
+        or "timed out" in str(e).lower()
+    )
+
+
 def _call_gemini(model_name: str, prompt: str) -> str:
-    """Call Gemini with retries on transient API errors."""
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    """Call Gemini with retries on transient API errors and timeouts."""
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"],
+        http_options={"timeout": API_TIMEOUT_S * 1000},  # milliseconds
+    )
     for attempt in range(8):
         try:
             response = client.models.generate_content(
@@ -51,17 +66,19 @@ def _call_gemini(model_name: str, prompt: str) -> str:
             if attempt == 7:
                 raise
             code = getattr(e, "status_code", None) or getattr(e, "code", None)
-            if code not in (429, 503):
+            if code not in (429, 503) and not _is_timeout(e):
                 raise
             wait = 30 * (attempt + 1)
-            print(f"  [{code}] retrying in {wait}s...")
+            print(f"  [{code or type(e).__name__}] retrying in {wait}s...")
             time.sleep(wait)
     raise RuntimeError("unreachable")
 
 
 def _call_claude(model_name: str, prompt: str) -> str:
-    """Call Claude with retries on transient API errors."""
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    """Call Claude with retries on transient API errors and timeouts."""
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).with_options(
+        timeout=API_TIMEOUT_S, max_retries=0  # the loop below is the only retry policy
+    )
     for attempt in range(5):
         try:
             message = client.messages.create(
@@ -75,10 +92,12 @@ def _call_claude(model_name: str, prompt: str) -> str:
             if attempt == 4:
                 raise
             code = getattr(e, "status_code", None)
-            if code not in (429, 503, 529):
+            if code not in (429, 503, 529) and not isinstance(
+                e, anthropic.APIConnectionError  # includes APITimeoutError
+            ):
                 raise
             wait = 30 * (attempt + 1)
-            print(f"  [{code}] retrying in {wait}s...")
+            print(f"  [{code or type(e).__name__}] retrying in {wait}s...")
             time.sleep(wait)
     raise RuntimeError("unreachable")
 
@@ -832,12 +851,19 @@ def main() -> None:
             best_iteration = None
             best_rank = None
             best_outcome = None
+            api_error = None
 
             for iteration in range(1, MAX_ITERATIONS + 1):
                 print(f"\n=== Iteration {iteration} ===")
 
                 try:
                     response = call_model(model, prompt)
+                except Exception as e:
+                    # Retries exhausted: end this trial as API_ERROR, keep the run going.
+                    api_error = f"{type(e).__name__}: {e}"
+                    print(f"  API error on trial {trial} iteration {iteration}: {api_error}")
+                    break
+                try:
                     seq_data = measure_baseline(seq_bin, inputs)
                 except Exception as e:
                     print(f"  Error on trial {trial} iteration {iteration}: {e}")
@@ -899,7 +925,9 @@ def main() -> None:
                         sequential_code, parallel_code, evaluation, setup, best
                     )
 
-            if not trial_success:
+            if api_error is not None:
+                print(f"Trial {trial}: Aborted after an API error ({len(history)} iteration(s) kept).")
+            elif not trial_success:
                 print(
                     f"Trial {trial}: Did not pass all checks within {MAX_ITERATIONS} iterations."
                 )
@@ -914,6 +942,9 @@ def main() -> None:
             }
             if not trial_success and last_eval:
                 trial_record["failure_type"] = dominant_failure(last_eval)
+            if api_error is not None:
+                trial_record["failure_type"] = "API_ERROR"
+                trial_record["api_error"] = api_error
             if not trial_success and best_iteration is not None:
                 trial_record["best_iteration"] = best_iteration
                 trial_record["best_outcome"] = best_outcome
