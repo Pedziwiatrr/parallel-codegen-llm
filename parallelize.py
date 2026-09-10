@@ -579,7 +579,10 @@ def test_setup_text(sizes: dict[str, tuple[int, int]], threads: int) -> str:
     graphs = "; ".join(f"{name} N={n} M={m}" for name, (n, m) in sizes.items())
     return (
         f"- The test machine has {threads} hardware threads available to the program.\n"
-        f"- The program is run on these graphs (N vertices, M undirected edges): {graphs}."
+        f"- The program is run on these graphs (N vertices, M undirected edges): {graphs}.\n"
+        "- The program is compiled with g++ -std=c++17 -O2 -pthread. Features from C++20 or later"
+        " (std::barrier, std::latch, std::counting_semaphore, std::jthread) are not available."
+        " Include every header you use."
     )
 
 
