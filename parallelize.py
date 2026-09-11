@@ -647,7 +647,7 @@ Guidelines for parallel graph algorithms:
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly the comment "// OUTPUT" (a comment in the C++ source; the program must not print it).
+- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the result. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
 - The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
@@ -827,7 +827,7 @@ Test setup:
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
 - Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them only in a final section of main that begins with a line containing exactly the comment "// OUTPUT" (a comment in the C++ source; the program must not print it).
+- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the result. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
 - The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
