@@ -32,8 +32,8 @@ INPUT_FILES = [
 ]
 INPUT_MODES = dict(INPUT_FILES)
 SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
-MAX_ITERATIONS = 6
-NUM_TRIALS = 10
+MAX_ITERATIONS = 8
+NUM_TRIALS = 8
 TIMEOUT_S = 60  # per single run of a binary
 API_TIMEOUT_S = (
     300  # per model API call; a timeout is retried like a transient API error
@@ -48,7 +48,7 @@ SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 
 
 class EmptyResponse(RuntimeError):
@@ -107,9 +107,7 @@ def _call_claude(model_name: str, prompt: str) -> str:
                 },  # no model thinks in this protocol; Opus 5 would by default
                 messages=[{"role": "user", "content": prompt}],
             )
-            text = next(
-                (b.text for b in message.content if b.type == "text"), None
-            )
+            text = next((b.text for b in message.content if b.type == "text"), None)
             if text is None:
                 raise EmptyResponse(
                     f"no text block (stop_reason={message.stop_reason},"
@@ -120,12 +118,15 @@ def _call_claude(model_name: str, prompt: str) -> str:
             if attempt == 4:
                 raise
             code = getattr(e, "status_code", None)
-            if code not in (429, 503, 529) and not isinstance(
-                e,
-                (
-                    anthropic.APIConnectionError,  # includes APITimeoutError
-                    EmptyResponse,  # the same prompt usually answers with code on a retry
-                ),
+            if (
+                code not in (429, 503, 529)
+                and not isinstance(
+                    e,
+                    (
+                        anthropic.APIConnectionError,  # includes APITimeoutError
+                        EmptyResponse,  # the same prompt usually answers with code on a retry
+                    ),
+                )
             ):
                 raise
             wait = 30 * (attempt + 1)
@@ -604,19 +605,44 @@ def test_setup_text(sizes: dict[str, tuple[int, int]], threads: int) -> str:
     )
 
 
+def acceptance_criteria_text() -> str:
+    """The 'Acceptance criteria' section, generated from the thresholds so it cannot drift from the code."""
+    full = [name for name, mode in INPUT_FILES if mode == "full"]
+    correctness_only = [name for name, mode in INPUT_FILES if mode != "full"]
+    speeds = ", ".join(
+        f"at least {SPEEDUP_THRESHOLDS[name]:.2f}x on {name}" for name in full
+    )
+    if len(correctness_only) == 1:
+        rest = f"{correctness_only[0]} is checked for correctness only"
+    else:
+        rest = f"{' and '.join(correctness_only)} are checked for correctness only"
+    return (
+        "Acceptance criteria, checked on every graph:\n"
+        f"- No data races reported by ThreadSanitizer, and every run finishes within {TIMEOUT_S} s.\n"
+        "- The set of visited vertices matches the sequential program.\n"
+        "- Speedup over the sequential program, measuring only the traversal:"
+        f" {speeds}; {rest}."
+    )
+
+
 def build_initial_prompt(sequential_code: str, setup: str) -> str:
     """Build the first prompt asking for a parallel BFS."""
+    criteria = acceptance_criteria_text()
     return f"""You are an expert C++ programmer. Parallelize the following BFS implementation using std::thread.
 
 Test setup:
 {setup}
 
+{criteria}
+
 Guidelines for parallel graph algorithms:
-- Match the number of worker threads to the amount of work; small frontiers should be processed by a single thread.
+- Decide per level, at run time, how many threads to use for that level: process small frontiers on one thread with plain non-atomic operations, and scale the number of active threads with the frontier size instead of always using every hardware thread.
 - Start a thread pool once and reuse it across levels; never create threads per level.
-- On hot paths, prefer spinning on an atomic for short waits over condition variables; waking a sleeping thread costs tens of microseconds.
+- On hot paths, prefer spinning on an atomic for short waits over condition variables; waking a sleeping thread costs tens of microseconds. Every spin loop must also check a shutdown flag so workers can exit when the pool is destroyed.
 - Use one synchronization point per level in level-synchronous algorithms.
 - Build the next frontier in place in a shared array by reserving blocks with an atomic counter, instead of merging per-thread buffers.
+- Mark vertices as visited with an atomic compare-and-exchange on a per-vertex flag, not with a mutex.
+- Partition the current frontier into contiguous blocks, one per thread, rather than handing out single vertices through a shared queue.
 
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
@@ -786,6 +812,7 @@ def build_refine_prompt(
         )
         lines.extend(describe_results(best_evaluation))
     feedback = "\n".join(lines)
+    criteria = acceptance_criteria_text()
 
     return f"""The following parallel BFS implementation has issues that need to be fixed.
 
@@ -794,6 +821,8 @@ Evaluation results:
 
 Test setup:
 {setup}
+
+{criteria}
 
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
