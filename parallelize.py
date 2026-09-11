@@ -41,11 +41,18 @@ API_TIMEOUT_S = (
 MEMORY_LIMIT_GB = (
     8  # per benchmark process; a runaway allocation dies instead of hanging the machine
 )
+MAX_OUTPUT_TOKENS = (
+    16000  # a truncated answer costs a whole iteration, so leave room for long code
+)
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
 PROMPT_VERSION = 3
+
+
+class EmptyResponse(RuntimeError):
+    """The API answered without a text block, so there is no program to evaluate."""
 
 
 def _is_timeout(e: Exception) -> bool:
@@ -94,20 +101,31 @@ def _call_claude(model_name: str, prompt: str) -> str:
         try:
             message = client.messages.create(
                 model=model_name,
-                max_tokens=8192,
+                max_tokens=MAX_OUTPUT_TOKENS,
                 thinking={
                     "type": "disabled"
                 },  # no model thinks in this protocol; Opus 5 would by default
                 messages=[{"role": "user", "content": prompt}],
             )
-            return next(b.text for b in message.content if b.type == "text")
+            text = next(
+                (b.text for b in message.content if b.type == "text"), None
+            )
+            if text is None:
+                raise EmptyResponse(
+                    f"no text block (stop_reason={message.stop_reason},"
+                    f" blocks={[b.type for b in message.content]})"
+                )
+            return text
         except Exception as e:
             if attempt == 4:
                 raise
             code = getattr(e, "status_code", None)
             if code not in (429, 503, 529) and not isinstance(
                 e,
-                anthropic.APIConnectionError,  # includes APITimeoutError
+                (
+                    anthropic.APIConnectionError,  # includes APITimeoutError
+                    EmptyResponse,  # the same prompt usually answers with code on a retry
+                ),
             ):
                 raise
             wait = 30 * (attempt + 1)
@@ -942,6 +960,7 @@ def main() -> None:
                     "hardware_threads": hw_threads,
                     "skip_after_timeout": True,
                     "memory_limit_gb": MEMORY_LIMIT_GB,
+                    "max_output_tokens": MAX_OUTPUT_TOKENS,
                     "seq_reps": SEQ_REPS,
                     "par_reps": PAR_REPS,
                     "sequential_baseline_startup": baseline_record(startup_baseline),
