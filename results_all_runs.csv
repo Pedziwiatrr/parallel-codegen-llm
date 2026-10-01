@@ -1,0 +1,10 @@
+run,prompt_version,model,trials,iterations,usable_iterations,random_median,random_max,tree_median,tree_max,line_median,line_max,trials_passed,source_file
+v2,2,Haiku 4.5,10,60,14,0.697,0.902,0.026,0.035,0.225,0.380,0,20260906_102507.json
+v2,2,Sonnet 4.6,10,60,34,5.545,8.091,0.568,0.820,0.354,1.074,0,20260906_102507.json
+v2,2,Gemini 2.5 Flash,10,60,21,5.319,7.496,0.458,0.749,0.539,0.967,0,20260906_102507.json
+v3,3,Sonnet 4.6,10,60,43,1.304,7.003,0.357,1.032,0.465,1.359,0,20260911_011933.json
+v3,3,Opus 5,6,33,9,1.455,1.632,0.450,0.821,0.354,0.594,0,20260911_011933.json
+v4,4,Sonnet 4.6,8,64,49,1.358,1.563,0.418,0.750,0.483,0.597,0,20260912_015236.json
+v4,4,Gemini 2.5 Flash,8,64,3,5.647,5.836,0.595,0.659,0.492,0.526,0,20260912_015236.json
+v4,4,Opus 5,8,59,23,1.363,1.579,0.538,0.894,0.446,0.676,0,20260912_015236.json
+reference,,REFERENCE_levelsync,,4,4,4.340,4.891,1.593,1.947,1.382,1.530,,experiments/bfs/parallel/reference/bfs_tree_levelsync.cpp
