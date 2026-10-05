@@ -33,9 +33,15 @@ scaling/verify/bin/
 scaling/verify/phase_src/
 scaling/plots/
 
+# Crossval checks
+crossval/tsan_recheck/
+crossval/tsan_recheck.lock
+crossval/summary.md
+
 # Local working files
 local/
 draft_scripts/
 runs/night_*.log
 runs/smoke/
 notes/
+
