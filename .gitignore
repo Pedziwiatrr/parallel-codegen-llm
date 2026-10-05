@@ -15,6 +15,7 @@ build/
 runs/*
 !runs/*.json
 !runs/README.md
+plots/
 
 # Build artifacts
 *.out
