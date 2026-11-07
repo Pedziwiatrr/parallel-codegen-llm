@@ -22,7 +22,7 @@ from instrument import OUTPUT_MARKER, instrument
 
 import gen_graphs
 
-SEQUENTIAL_CPP = Path("experiments/bfs/sequential.cpp")
+SEQUENTIAL_CPP = Path("experiments/bfs/sequential_v5.cpp")  # v1-v4: sequential.cpp
 RUNS_DIR = Path("runs")
 INPUT_FILES = [
     ("random.txt", "full"),
@@ -48,7 +48,7 @@ SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5  # v2-v4 are the commits 6440404, b102c4b and e2c3120
 
 
 class EmptyResponse(RuntimeError):
@@ -353,6 +353,56 @@ def median_or_none(values: list) -> float | None:
     return float(statistics.median(values))
 
 
+def parse_pair(line: str) -> tuple[int, int] | None:
+    """One output line as (vertex, distance), None if it is not two integers."""
+    try:
+        vertex, distance = map(int, line.split())
+    except ValueError:
+        return None
+    return vertex, distance
+
+
+def reference_distances(stdout: str) -> dict[int, int]:
+    """{vertex: distance} from the sequential reference output."""
+    return dict(parse_pair(line) for line in stdout.splitlines())
+
+
+def compare_output(expected: dict[int, int], stdout: str) -> dict:
+    """Compare the printed (vertex, distance) lines with the reference, in any order.
+
+    extra counts every line beyond one per reachable vertex: unreadable lines, unreachable
+    vertices and repeated vertices (also counted in duplicates).
+    """
+    lines = stdout.splitlines()
+    printed: dict[int, int] = {}
+    extra, wrong = [], []
+    duplicates = 0
+    for line in lines:
+        pair = parse_pair(line)
+        if pair is None or pair[0] not in expected:
+            extra.append(line)
+        elif pair[0] in printed:
+            extra.append(line)
+            duplicates += 1
+        else:
+            vertex, distance = pair
+            printed[vertex] = distance
+            if distance != expected[vertex]:
+                wrong.append((vertex, distance, expected[vertex]))
+    missing = sorted(v for v in expected if v not in printed)
+    return {
+        "expected": len(expected),
+        "received": len(lines),
+        "missing": len(missing),
+        "extra": len(extra),
+        "duplicates": duplicates,
+        "wrong_distance": len(wrong),
+        "missing_sample": missing[:5],
+        "extra_sample": extra[:5],
+        "wrong_distance_sample": sorted(wrong)[:5],
+    }
+
+
 def measure_sequential(
     sequential_binary: Path, inputs: list[Path]
 ) -> dict[str, tuple[str, float, float, dict]]:
@@ -510,10 +560,10 @@ def evaluate(
                 abort_seen, abort_reason = True, "timeout"
 
         if instrument_ok and entry["skipped"] is None:
-            seq_sorted = sorted(seq_stdout.splitlines())
+            expected = reference_distances(seq_stdout)
             timed_out = False
             matches = True
-            mismatch_stdout = ""
+            diff = None
             for _ in range(PAR_REPS):
                 par_stdout, par_stderr, _, timed_out, par_oom = run_binary(
                     parallel_bin, inp, TIMEOUT_S
@@ -527,9 +577,11 @@ def evaluate(
                 entry["print_ms_runs"].append(
                     parse_bench_ms(par_stderr, "BENCH_PRINT_MS")
                 )
-                if matches and sorted(par_stdout.splitlines()) != seq_sorted:
-                    matches = False
-                    mismatch_stdout = par_stdout
+                if matches:
+                    diff = compare_output(expected, par_stdout)
+                    matches = not (
+                        diff["missing"] or diff["extra"] or diff["wrong_distance"]
+                    )
             entry["timed_out"] = timed_out
             if entry["oom"]:
                 abort_seen, abort_reason = True, "oom"
@@ -556,19 +608,7 @@ def evaluate(
                     entry["parallel_ms"] + entry["print_excess_ms"]
                 )
             if not entry["output_matches"] and not timed_out and not entry["oom"]:
-                seq_lines = seq_stdout.splitlines()
-                par_lines = mismatch_stdout.splitlines()
-                missing = sorted(set(seq_lines) - set(par_lines), key=int)
-                extra = sorted(set(par_lines) - set(seq_lines))
-                entry["output_diff"] = {
-                    "expected": len(seq_lines),
-                    "received": len(par_lines),
-                    "missing": len(missing),
-                    "extra": len(extra),
-                    "duplicates": len(par_lines) - len(set(par_lines)),
-                    "missing_sample": missing[:5],
-                    "extra_sample": extra[:5],
-                }
+                entry["output_diff"] = diff
 
         entry["outcome"] = compute_outcome(entry)
         results[name] = entry
@@ -619,7 +659,8 @@ def acceptance_criteria_text() -> str:
     return (
         "Acceptance criteria, checked on every graph:\n"
         f"- No data races reported by ThreadSanitizer, and every run finishes within {TIMEOUT_S} s.\n"
-        "- The set of visited vertices matches the sequential program.\n"
+        "- The printed (vertex, distance) pairs match the sequential program: every reachable vertex"
+        " exactly once, with its distance from vertex 0.\n"
         "- Speedup over the sequential program, measuring only the traversal:"
         f" {speeds}; {rest}."
     )
@@ -646,9 +687,11 @@ Guidelines for parallel graph algorithms:
 
 Requirements:
 - The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
-- Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the result. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
-- The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
+- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.
+- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.
+- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
+- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.
+- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
 - Return a single ```cpp code block with the complete program, no explanation.
@@ -705,17 +748,25 @@ def describe_results(evaluation: dict) -> list[str]:
             diff = r.get("output_diff")
             if diff:
                 lines.append(
-                    f"  Expected {diff['expected']} lines, got {diff['received']}"
-                    f" ({diff['missing']} missing, {diff['extra']} extra, {diff['duplicates']} duplicate)"
+                    f"  Expected {diff['expected']} lines, one per reachable vertex, got {diff['received']}."
+                    f" Missing vertices: {diff['missing']}, extra lines: {diff['extra']}"
+                    f" (repeated vertices among them: {diff['duplicates']}),"
+                    f" wrong distances: {diff['wrong_distance']}"
                 )
                 if diff["missing_sample"]:
                     lines.append(
-                        f"  Example missing vertices: {', '.join(diff['missing_sample'])}"
+                        f"  Example missing vertices: {', '.join(map(str, diff['missing_sample']))}"
                     )
                 if diff["extra_sample"]:
                     lines.append(
                         f"  Example extra lines: {', '.join(repr(x) for x in diff['extra_sample'])}"
                     )
+                if diff["wrong_distance_sample"]:
+                    examples = ", ".join(
+                        f"vertex {v} has {d} instead of {e}"
+                        for v, d, e in diff["wrong_distance_sample"]
+                    )
+                    lines.append(f"  Example wrong distances: {examples}")
             if r["parallel_ms"] is not None:
                 lines.append(
                     f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
@@ -826,9 +877,11 @@ Test setup:
 
 Requirements:
 - Read from stdin: first line "N M", then M lines "u v" (undirected edges).
-- Visit all reachable vertices from vertex 0. The output should be the set of all visited vertices, one per line. Order does not matter — the harness compares vertex sets, not sequences.
-- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the result. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
-- The harness measures time from the end of input reading to the "// OUTPUT" line; all traversal work must happen before it.
+- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.
+- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.
+- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
+- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.
+- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.
 - Use "\\n" for line breaks in the output, not std::endl.
 - Use std::thread for parallelism. No OpenMP, no TBB.
 - Return a single ```cpp code block with the complete program, no explanation.
