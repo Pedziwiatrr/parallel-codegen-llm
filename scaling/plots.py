@@ -5,8 +5,10 @@ from collections import Counter
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import ScalarFormatter
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -24,20 +26,24 @@ LABELS = {
         "winner": "winner",
         "nearmiss": "near-miss",
         "nearmiss_ylabel": "Speedup ($T_{seq}$ / $T_{par}$), binary tree",
+        "nearmiss_codes": "near-miss codes",
         "parity": "parity ($T_{par} = T_{seq}$)",
+        "decimal": ".",
     },
     "pl": {
         "topo": {"random": "Graf losowy", "tree": "Drzewo binarne", "line": "Łańcuch"},
         "xlabel_n": "Liczba wierzchołków N",
-        "ylabel_speedup": "Przyspieszenie ($T_{seq}$ / $T_{par}$)",
+        "ylabel_speedup": "Przyśpieszenie ($T_{seq}$ / $T_{par}$)",
         "ylabel_time": "Czas wykonania [ms]",
         "seq_ref": "Referencja sekwencyjna",
         "succ_trials": "Udane próby",
         "fail_trials": "Nieudane próby",
         "winner": "zwycięzca",
         "nearmiss": "prawie udany",
-        "nearmiss_ylabel": "Przyspieszenie ($T_{seq}$ / $T_{par}$), drzewo binarne",
+        "nearmiss_ylabel": "Przyśpieszenie ($T_{seq}$ / $T_{par}$), drzewo binarne",
+        "nearmiss_codes": "kody prawie udane",
         "parity": "próg $T_{par} = T_{seq}$",
+        "decimal": ",",
     },
 }
 L = LABELS["en"]
@@ -50,22 +56,42 @@ MODEL_LABEL = {
     "claude-sonnet-4-6": "Claude Sonnet 4.6",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
 }
-FAILURE_ORDER = ["COMPILE_FAIL", "INSTRUMENT_FAIL", "TSAN_RACE", "TSAN_TIMEOUT", "TIMEOUT", "MISMATCH", "SLOWER"]
+FAILURE_ORDER = [
+    "COMPILE_FAIL",
+    "INSTRUMENT_FAIL",
+    "TSAN_RACE",
+    "TSAN_TIMEOUT",
+    "TIMEOUT",
+    "MISMATCH",
+    "SLOWER",
+]
 FAILURE_COLOR = {
-    "COMPILE_FAIL": "#7f7f7f", "INSTRUMENT_FAIL": "#c7c7c7", "TSAN_RACE": "#d62728",
-    "TSAN_TIMEOUT": "#ff9896", "TIMEOUT": "#9467bd", "MISMATCH": "#ff7f0e", "SLOWER": "#1f77b4",
+    "COMPILE_FAIL": "#7f7f7f",
+    "INSTRUMENT_FAIL": "#c7c7c7",
+    "TSAN_RACE": "#d62728",
+    "TSAN_TIMEOUT": "#ff9896",
+    "TIMEOUT": "#9467bd",
+    "MISMATCH": "#ff7f0e",
+    "SLOWER": "#1f77b4",
 }
 
-plt.rcParams.update({
-    "figure.dpi": 100,
-    "savefig.dpi": 300,
-    "font.size": 10,
-    "axes.grid": True,
-    "grid.alpha": 0.3,
-    "axes.spines.top": False,
-    "axes.spines.right": False,
-    "legend.frameon": False,
-})
+plt.rcParams.update(
+    {
+        "figure.dpi": 100,
+        "savefig.dpi": 300,
+        "font.size": 10,
+        "axes.grid": True,
+        "grid.alpha": 0.3,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "legend.frameon": False,
+    }
+)
+
+
+class DecimalFormatter(ScalarFormatter):
+    def __call__(self, x, pos=None):
+        return super().__call__(x, pos).replace(".", L["decimal"])
 
 
 def save(fig, name: str) -> None:
@@ -114,18 +140,27 @@ def plot_speedup(rows: list[dict]) -> None:
     for ax, topo in zip(axes, TOPOLOGIES):
         for f in files:
             pts = sorted(
-                (r for r in rows if r["file"] == f and r["topology"] == topo and valid(r)),
+                (
+                    r
+                    for r in rows
+                    if r["file"] == f and r["topology"] == topo and valid(r)
+                ),
                 key=lambda r: r["n"],
             )
             if not pts:
                 continue
-            ax.plot([r["n"] for r in pts], [r["speedup"] for r in pts],
-                    label=code_label(pts[0]), **code_style(pts[0]))
+            ax.plot(
+                [r["n"] for r in pts],
+                [r["speedup"] for r in pts],
+                label=code_label(pts[0]),
+                **code_style(pts[0]),
+            )
         ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":")
         ax.set_xscale("log")
         ax.set_title(L["topo"][topo])
         ax.set_xlabel(L["xlabel_n"])
     axes[0].set_ylabel(L["ylabel_speedup"])
+    axes[0].yaxis.set_major_formatter(DecimalFormatter())
     handles, labels = axes[0].get_legend_handles_labels()
     for ax in axes[1:]:
         h, l = ax.get_legend_handles_labels()
@@ -133,8 +168,14 @@ def plot_speedup(rows: list[dict]) -> None:
             if li not in labels:
                 handles.append(hi)
                 labels.append(li)
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.02),
-               ncol=4, fontsize=8)
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.02),
+        ncol=4,
+        fontsize=8,
+    )
     save(fig, "speedup_vs_n")
 
 
@@ -147,17 +188,31 @@ def plot_times(rows: list[dict]) -> None:
             if r["topology"] == topo and r["seq_ms"] is not None:
                 seq_pts[r["n"]] = r["seq_ms"]
         ns = sorted(seq_pts)
-        ax.plot(ns, [seq_pts[n] for n in ns], color="black", linewidth=2.0,
-                label=L["seq_ref"], zorder=5)
+        ax.plot(
+            ns,
+            [seq_pts[n] for n in ns],
+            color="black",
+            linewidth=2.0,
+            label=L["seq_ref"],
+            zorder=5,
+        )
         for f in files:
             pts = sorted(
-                (r for r in rows if r["file"] == f and r["topology"] == topo and valid(r)),
+                (
+                    r
+                    for r in rows
+                    if r["file"] == f and r["topology"] == topo and valid(r)
+                ),
                 key=lambda r: r["n"],
             )
             if not pts:
                 continue
-            ax.plot([r["n"] for r in pts], [r["par_ms"] for r in pts],
-                    label=code_label(pts[0]), **code_style(pts[0]))
+            ax.plot(
+                [r["n"] for r in pts],
+                [r["par_ms"] for r in pts],
+                label=code_label(pts[0]),
+                **code_style(pts[0]),
+            )
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_title(L["topo"][topo])
@@ -170,8 +225,14 @@ def plot_times(rows: list[dict]) -> None:
             if li not in labels:
                 handles.append(hi)
                 labels.append(li)
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.02),
-               ncol=4, fontsize=8)
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.02),
+        ncol=4,
+        fontsize=8,
+    )
     save(fig, "time_vs_n")
 
 
@@ -208,8 +269,11 @@ def plot_success(trials_by_model: dict[str, list[dict]]) -> None:
 def plot_failures(trials_by_model: dict[str, list[dict]]) -> None:
     models = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
     counts = {
-        m: Counter(t["failure_type"] for t in trials_by_model[m]
-                   if not t["success"] and t.get("failure_type"))
+        m: Counter(
+            t["failure_type"]
+            for t in trials_by_model[m]
+            if not t["success"] and t.get("failure_type")
+        )
         for m in models
     }
     fig, ax = plt.subplots(figsize=(5.5, 3.4))
@@ -219,8 +283,14 @@ def plot_failures(trials_by_model: dict[str, list[dict]]) -> None:
         vals = [counts[m].get(ft, 0) for m in models]
         if not any(vals):
             continue
-        ax.bar(x, vals, width=0.55, bottom=bottom, label=ft.replace("_", " "),
-               color=FAILURE_COLOR[ft])
+        ax.bar(
+            x,
+            vals,
+            width=0.55,
+            bottom=bottom,
+            label=ft.replace("_", " "),
+            color=FAILURE_COLOR[ft],
+        )
         bottom = [b + v for b, v in zip(bottom, vals)]
     ax.set_xticks(list(x))
     ax.set_xticklabels([MODEL_LABEL[m] for m in models], fontsize=9)
@@ -233,17 +303,31 @@ def plot_nearmiss_tree(rows: list[dict]) -> None:
     nm = [r for r in rows if r["status"] == "nearmiss" and r["topology"] == "tree"]
     files = sorted({r["file"] for r in nm})
     fig, ax = plt.subplots(figsize=(6, 4))
+    # one legend entry per model
+    first, count = {}, Counter()
     for f in files:
-        pts = sorted((r for r in nm if r["file"] == f and valid(r)), key=lambda r: r["n"])
+        pts = sorted(
+            (r for r in nm if r["file"] == f and valid(r)), key=lambda r: r["n"]
+        )
         if not pts:
             continue
-        ax.plot([r["n"] for r in pts], [r["speedup"] for r in pts],
-                label=code_label(pts[0]), **code_style(pts[0]))
-    ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":", label=L["parity"])
+        (line,) = ax.plot(
+            [r["n"] for r in pts], [r["speedup"] for r in pts], **code_style(pts[0])
+        )
+        first.setdefault(pts[0]["model"], line)
+        count[pts[0]["model"]] += 1
+    parity = ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":")
     ax.set_xscale("log")
     ax.set_xlabel(L["xlabel_n"])
     ax.set_ylabel(L["nearmiss_ylabel"])
-    ax.legend(fontsize=8, loc="center left", bbox_to_anchor=(1.02, 0.5))
+    ax.yaxis.set_major_formatter(DecimalFormatter())
+    models = [m for m in MODEL_COLOR if m in first]
+    handles = [first[m] for m in models] + [parity]
+    labels = [f"{m.capitalize()} ({count[m]} {L['nearmiss_codes']})" for m in models]
+    labels.append(L["parity"])
+    ax.legend(
+        handles, labels, fontsize=8, loc="center left", bbox_to_anchor=(1.02, 0.5)
+    )
     save(fig, "nearmiss_tree")
 
 
