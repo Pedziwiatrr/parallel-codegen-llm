@@ -85,7 +85,7 @@ the sequential reference.
 otherwise REJECT.
 """
 
-# call_model returns only text, so token usage is caught here, per thread.
+# Token usage in more detail than call_model gives is caught here, per thread.
 _local = threading.local()
 
 
@@ -296,7 +296,7 @@ def review(checker: str, prompt: str) -> dict:
     for _ in range(2):
         _local.usage = []
         t0 = time.perf_counter()
-        text = parallelize.call_model(checker, prompt)
+        text, _ = parallelize.call_model(checker, prompt)
         answer, before, after, error = parse_answer(text)
         attempts.append(
             {

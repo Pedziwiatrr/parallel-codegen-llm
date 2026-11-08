@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import re
@@ -47,8 +48,44 @@ MAX_OUTPUT_TOKENS = (
 SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
 PAR_REPS = 3  # timed parallel run: median of this many runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
-MODELS = ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-2.5-flash"]
+MODELS = [
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-4-6",
+    "gemini-2.5-flash",
+    "claude-opus-5-5",
+]
 PROMPT_VERSION = 5  # v2-v4 are the commits 6440404, b102c4b and e2c3120
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Output limits and effort levels from the API docs, 2026-10-06.
+CLAUDE_MODELS = {
+    "claude-haiku-4-5-20251001": {
+        "max_tokens": 64000,
+        "thinking": "budget",
+        "effort": None,
+        "efforts": (),
+    },
+    "claude-sonnet-4-6": {
+        "max_tokens": 128000,
+        "thinking": "adaptive",
+        "effort": "high",
+        "efforts": ("low", "medium", "high", "max"),
+    },
+    "claude-opus-5": {  # v4 and crossval
+        "max_tokens": 128000,
+        "thinking": "adaptive",
+        "effort": "high",
+        "efforts": EFFORTS,
+    },
+    "claude-opus-5-5": {
+        "max_tokens": 128000,
+        "thinking": "always",
+        "effort": "medium",
+        "efforts": EFFORTS,
+    },
+}
+THREADS_ENV = "PGLLM_THREADS"
+THREAD_COUNTS = [4, 8, 16]
+THREAD_COSTS_CPP = Path("experiments/bfs/thread_costs.cpp")
 
 
 class EmptyResponse(RuntimeError):
@@ -66,7 +103,18 @@ def _is_timeout(e: Exception) -> bool:
     )
 
 
-def _call_gemini(model_name: str, prompt: str) -> str:
+def _usage(input_tokens: int, output_tokens: int, stop_reason: str) -> dict:
+    """Token counts and stop_reason of one response, logged when it hit max_tokens."""
+    if stop_reason == "max_tokens":
+        print(f"  stop_reason max_tokens after {output_tokens} output tokens")
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "stop_reason": stop_reason,
+    }
+
+
+def _call_gemini(model_name: str, prompt: str) -> tuple[str, list[dict]]:
     """Call Gemini with retries on transient API errors and timeouts."""
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"],
@@ -78,7 +126,17 @@ def _call_gemini(model_name: str, prompt: str) -> str:
                 model=model_name,
                 contents=prompt,
             )
-            return response.text
+            u = response.usage_metadata
+            finish = (
+                response.candidates[0].finish_reason if response.candidates else None
+            )
+            usage = _usage(
+                u and u.prompt_token_count,
+                # thinking counts as output, as for Claude
+                u and (u.candidates_token_count or 0) + (u.thoughts_token_count or 0),
+                finish and finish.lower(),
+            )
+            return response.text, [usage]
         except Exception as e:
             if attempt == 7:
                 raise
@@ -91,21 +149,63 @@ def _call_gemini(model_name: str, prompt: str) -> str:
     raise RuntimeError("unreachable")
 
 
-def _call_claude(model_name: str, prompt: str) -> str:
+def claude_settings(
+    model_name: str, thinking: bool = False, effort: str | None = None
+) -> dict:
+    """Request settings for one Claude model."""
+    model = CLAUDE_MODELS[model_name]
+    if not thinking and model["thinking"] != "always":
+        return {"max_tokens": MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"}}
+    settings = {"max_tokens": model["max_tokens"]}
+    if model["thinking"] == "budget":
+        budget = model["max_tokens"] - MAX_OUTPUT_TOKENS
+        settings["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    else:
+        settings["thinking"] = {"type": "adaptive"}
+    if model["effort"]:
+        level = effort or model["effort"]
+        if level not in model["efforts"]:
+            raise ValueError(f"{model_name} does not accept effort {level}")
+        settings["output_config"] = {"effort": level}
+    return settings
+
+
+def _status_code(e: Exception) -> int | None:
+    """Status code of an API error, read from its type for errors inside a stream."""
+    body = getattr(e, "body", None)
+    kind = body.get("error", {}).get("type") if isinstance(body, dict) else None
+    stream_codes = {"overloaded_error": 529, "rate_limit_error": 429}
+    return stream_codes.get(kind) or getattr(e, "status_code", None)
+
+
+def _call_claude(
+    model_name: str, prompt: str, settings: dict
+) -> tuple[str, list[dict]]:
     """Call Claude with retries on transient API errors and timeouts."""
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).with_options(
         timeout=API_TIMEOUT_S,
         max_retries=0,  # the loop below is the only retry policy
     )
+    request = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        **settings,
+    }
+    usage = []  # every response, also the empty ones that are retried
     for attempt in range(5):
         try:
-            message = client.messages.create(
-                model=model_name,
-                max_tokens=MAX_OUTPUT_TOKENS,
-                thinking={
-                    "type": "disabled"
-                },  # no model thinks in this protocol; Opus 5 would by default
-                messages=[{"role": "user", "content": prompt}],
+            if settings["max_tokens"] > MAX_OUTPUT_TOKENS:
+                # Long answers must be streamed.
+                with client.messages.stream(**request) as stream:
+                    message = stream.get_final_message()
+            else:
+                message = client.messages.create(**request)
+            usage.append(
+                _usage(
+                    message.usage.input_tokens,
+                    message.usage.output_tokens,
+                    message.stop_reason,
+                )
             )
             text = next((b.text for b in message.content if b.type == "text"), None)
             if text is None:
@@ -113,11 +213,11 @@ def _call_claude(model_name: str, prompt: str) -> str:
                     f"no text block (stop_reason={message.stop_reason},"
                     f" blocks={[b.type for b in message.content]})"
                 )
-            return text
+            return text, usage
         except Exception as e:
             if attempt == 4:
                 raise
-            code = getattr(e, "status_code", None)
+            code = _status_code(e)
             if (
                 code not in (429, 503, 529)
                 and not isinstance(
@@ -135,12 +235,14 @@ def _call_claude(model_name: str, prompt: str) -> str:
     raise RuntimeError("unreachable")
 
 
-def call_model(model_name: str, prompt: str) -> str:
-    """Route the prompt to the right provider."""
+def call_model(
+    model_name: str, prompt: str, settings: dict | None = None
+) -> tuple[str, list[dict]]:
+    """Route the prompt to the right provider. Returns the text and the usage of each response."""
     if model_name.startswith("gemini"):
         return _call_gemini(model_name, prompt)
     if model_name.startswith("claude"):
-        return _call_claude(model_name, prompt)
+        return _call_claude(model_name, prompt, settings or claude_settings(model_name))
     raise ValueError(f"Unknown model: {model_name}")
 
 
@@ -276,7 +378,11 @@ def _limit_address_space() -> None:
 
 
 def run_binary(
-    binary: Path, input_file: Path, timeout_s: int, tsan: bool = False
+    binary: Path,
+    input_file: Path,
+    timeout_s: int,
+    tsan: bool = False,
+    threads: int | None = None,
 ) -> tuple[str, str, float, bool, bool]:
     """Run a binary on an input file and time it, capped at MEMORY_LIMIT_GB of memory.
 
@@ -285,10 +391,11 @@ def run_binary(
     RLIMIT_DATA, so it is capped by the sanitizer's own allocator and resident-set limits instead.
     Returns (stdout, stderr, duration_ms, timed_out, out_of_memory).
     """
-    env = None
+    env = {k: v for k, v in os.environ.items() if k != THREADS_ENV}
+    if threads is not None:
+        env[THREADS_ENV] = str(threads)
     preexec = None
     if tsan:
-        env = dict(os.environ)
         env["TSAN_OPTIONS"] = (
             f"max_allocation_size_mb={MEMORY_LIMIT_GB * 1024 // 2}"
             f":hard_rss_limit_mb={MEMORY_LIMIT_GB * 1024}"
@@ -403,6 +510,83 @@ def compare_output(expected: dict[int, int], stdout: str) -> dict:
     }
 
 
+def timed_runs(
+    binary: Path, inp: Path, expected: dict[int, int], threads: int | None = None
+) -> dict:
+    """PAR_REPS timed runs on one graph."""
+    runs = {
+        "parallel_ms_runs": [],
+        "print_ms_runs": [],
+        "timed_out": False,
+        "oom": False,
+        "matches": True,
+        "diff": None,
+    }
+    for _ in range(PAR_REPS):
+        out, err, _, timed_out, oom = run_binary(
+            binary, inp, TIMEOUT_S, threads=threads
+        )
+        if oom or timed_out:
+            runs["oom"], runs["timed_out"] = oom, timed_out
+            break
+        runs["parallel_ms_runs"].append(parse_bench_ms(err))
+        runs["print_ms_runs"].append(parse_bench_ms(err, "BENCH_PRINT_MS"))
+        if runs["matches"]:
+            diff = compare_output(expected, out)
+            runs["diff"] = diff
+            runs["matches"] = not (
+                diff["missing"] or diff["extra"] or diff["wrong_distance"]
+            )
+    return runs
+
+
+def thread_run(
+    binary: Path,
+    inp: Path,
+    expected: dict[int, int],
+    threads: int,
+    seq_ms: float,
+    seq_print_ms: float,
+) -> dict:
+    """Timed runs with THREADS_ENV set, only reported."""
+    runs = timed_runs(binary, inp, expected, threads)
+    finished = not (runs["timed_out"] or runs["oom"])
+    par = median_or_none(runs["parallel_ms_runs"]) if finished else None
+    prints = median_or_none(runs["print_ms_runs"]) if finished else None
+    scored = None
+    if par is not None and prints is not None:
+        scored = par + max(0.0, prints - seq_print_ms)
+    return {
+        "threads": threads,
+        "parallel_ms": par,
+        "print_ms": prints,
+        "parallel_scored_ms": scored,
+        "speedup": seq_ms / scored if scored else None,
+        "output_matches": runs["matches"] and finished,
+        "timed_out": runs["timed_out"],
+        "oom": runs["oom"],
+        "parallel_ms_runs": runs["parallel_ms_runs"],
+        "print_ms_runs": runs["print_ms_runs"],
+    }
+
+
+def thread_run_text(t: dict) -> str:
+    """Feedback for one thread count."""
+    if t.get("skipped"):
+        status = "not run after a timeout or memory kill on an earlier graph"
+    elif t["timed_out"]:
+        status = f"exceeded the {TIMEOUT_S} s time limit"
+    elif t["oom"]:
+        status = f"exceeded the {MEMORY_LIMIT_GB} GB memory limit"
+    elif not t["output_matches"]:
+        status = "wrong output"
+    elif t["speedup"] is None:
+        status = "no timing line"
+    else:
+        status = f"{t['speedup']:.2f}x"
+    return f"{t['threads']} threads {status}"
+
+
 def measure_sequential(
     sequential_binary: Path, inputs: list[Path]
 ) -> dict[str, tuple[str, float, float, dict]]:
@@ -466,6 +650,7 @@ def evaluate(
     parallel_cpp_source: str,
     seq_data: dict[str, tuple[str, float, float, dict]],
     inputs: list[Path],
+    thread_counts: list[int] | None = None,
 ) -> dict:
     """Compile a generated source and check it on every graph against the sequential reference."""
     TMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -503,6 +688,7 @@ def evaluate(
     # After the first timeout or out-of-memory kill in an iteration the remaining graphs are not run.
     abort_seen = False
     abort_reason = ""
+    stalled = set()  # thread counts that timed out or ran out of memory
     for inp in inputs:
         name = inp.name
         seq_stdout, seq_ms, seq_print_ms, _ = seq_data[name]
@@ -561,33 +747,19 @@ def evaluate(
 
         if instrument_ok and entry["skipped"] is None:
             expected = reference_distances(seq_stdout)
-            timed_out = False
-            matches = True
-            diff = None
-            for _ in range(PAR_REPS):
-                par_stdout, par_stderr, _, timed_out, par_oom = run_binary(
-                    parallel_bin, inp, TIMEOUT_S
-                )
-                if par_oom:
-                    entry["oom"] = "timed_run"
-                    break
-                if timed_out:
-                    break
-                entry["parallel_ms_runs"].append(parse_bench_ms(par_stderr))
-                entry["print_ms_runs"].append(
-                    parse_bench_ms(par_stderr, "BENCH_PRINT_MS")
-                )
-                if matches:
-                    diff = compare_output(expected, par_stdout)
-                    matches = not (
-                        diff["missing"] or diff["extra"] or diff["wrong_distance"]
-                    )
+            runs = timed_runs(parallel_bin, inp, expected)
+            timed_out = runs["timed_out"]
+            entry["parallel_ms_runs"] = runs["parallel_ms_runs"]
+            entry["print_ms_runs"] = runs["print_ms_runs"]
             entry["timed_out"] = timed_out
-            if entry["oom"]:
+            if runs["oom"]:
+                entry["oom"] = "timed_run"
                 abort_seen, abort_reason = True, "oom"
             elif timed_out:
                 abort_seen, abort_reason = True, "timeout"
-            entry["output_matches"] = matches and not timed_out and not entry["oom"]
+            entry["output_matches"] = (
+                runs["matches"] and not timed_out and not entry["oom"]
+            )
             if timed_out:
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
@@ -608,7 +780,24 @@ def evaluate(
                     entry["parallel_ms"] + entry["print_excess_ms"]
                 )
             if not entry["output_matches"] and not timed_out and not entry["oom"]:
-                entry["output_diff"] = diff
+                entry["output_diff"] = runs["diff"]
+            if thread_counts is not None:
+                entry["thread_runs"] = []
+                if (
+                    entry["mode"] == "full"
+                    and entry["parallel_scored_ms"] is not None
+                    and not timed_out
+                ):
+                    for k in thread_counts:
+                        if k in stalled:
+                            entry["thread_runs"].append({"threads": k, "skipped": True})
+                            continue
+                        t = thread_run(
+                            parallel_bin, inp, expected, k, seq_ms, seq_print_ms
+                        )
+                        entry["thread_runs"].append(t)
+                        if t["timed_out"] or t["oom"]:
+                            stalled.add(k)
 
         entry["outcome"] = compute_outcome(entry)
         results[name] = entry
@@ -633,16 +822,82 @@ def hardware_threads() -> int:
     return os.cpu_count() or 1
 
 
-def test_setup_text(sizes: dict[str, tuple[int, int]], threads: int) -> str:
+def physical_cores() -> int | None:
+    """Physical cores this process may use, None if unknown."""
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    cores = set()
+    for cpu in os.sched_getaffinity(0):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            package = (topology / "physical_package_id").read_text()
+            cores.add((package, (topology / "core_id").read_text()))
+        except OSError:
+            return None
+    return len(cores)
+
+
+def measure_thread_costs(counts: list[int]) -> dict[str, dict[int, float]]:
+    """Compile and run THREAD_COSTS_CPP once."""
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    binary = TMP_DIR / "thread_costs"
+    ok, err = compile_cpp(THREAD_COSTS_CPP, binary, tsan=False)
+    if not ok:
+        raise RuntimeError(f"{THREAD_COSTS_CPP} failed to compile:\n{err}")
+    out = subprocess.run(
+        [str(binary), *map(str, counts)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    ).stdout
+    costs: dict[str, dict[int, float]] = {}
+    for line in out.splitlines():
+        kind, threads, us = line.split()
+        costs.setdefault(kind, {})[int(threads)] = float(us)
+    return costs
+
+
+def _and_list(values: list) -> str:
+    """Join as "4, 8 and 16"."""
+    words = [str(v) for v in values]
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def thread_costs_text(costs: dict[str, dict[int, float]]) -> str:
+    """The Test setup line with the thread costs."""
+
+    def row(kind: str) -> str:
+        return ", ".join(f"{us:.2f}" for us in costs[kind].values())
+
+    return (
+        "- Thread costs measured on this machine at the start of the run, as medians in"
+        f" microseconds for {_and_list(list(costs['spawn_join']))} threads."
+        f" Creating and joining the threads: {row('spawn_join')}."
+        f" One crossing of a barrier between levels: {row('spin_barrier')} with an atomic spin"
+        f" barrier and {row('cv_barrier')} with a mutex and a condition variable."
+    )
+
+
+def test_setup_text(
+    sizes: dict[str, tuple[int, int]],
+    threads: int,
+    cores: int | None = None,
+    costs: dict[str, dict[int, float]] | None = None,
+) -> str:
     """The 'Test setup' section shared by the initial and the refine prompt."""
     graphs = "; ".join(f"{name} N={n} M={m}" for name, (n, m) in sizes.items())
-    return (
-        f"- The test machine has {threads} hardware threads available to the program.\n"
+    on_cores = f" on {cores} physical cores" if cores else ""
+    text = (
+        f"- The test machine has {threads} hardware threads{on_cores} available to the program.\n"
         f"- The program is run on these graphs (N vertices, M undirected edges): {graphs}.\n"
         "- The program is compiled with g++ -std=c++17 -O2 -pthread. Features from C++20 or later"
         " (std::barrier, std::latch, std::counting_semaphore, std::jthread) are not available."
         " Include every header you use."
     )
+    if costs:
+        text += "\n" + thread_costs_text(costs)
+    return text
 
 
 def acceptance_criteria_text() -> str:
@@ -666,9 +921,48 @@ def acceptance_criteria_text() -> str:
     )
 
 
-def build_initial_prompt(sequential_code: str, setup: str) -> str:
+def requirements_text(input_line: str, thread_counts: list[int] | None = None) -> str:
+    """The 'Requirements' list shared by both prompts."""
+    rules = [
+        input_line,
+        '- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.',
+        "- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.",
+        "- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.",
+        '- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.',
+        '- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.',
+        '- Make main the last function in the file. Put the edge-reading for loop, the // OUTPUT line and the final "return 0;" directly in the body of main, not inside a nested block such as an if, a loop, a lambda or a pair of braces. No code that writes to stdout may come before the // OUTPUT line anywhere in the file, not even in a helper function that is only called after it.',
+        '- Use "\\n" for line breaks in the output, not std::endl.',
+        "- Use std::thread for parallelism. No OpenMP, no TBB.",
+    ]
+    if thread_counts is not None:
+        rule = (
+            f"- Read the number of threads from the environment variable {THREADS_ENV} when it is"
+            " set, for example with std::getenv. It is the largest number of threads that may work"
+            " on the traversal at the same time, counting the main thread if it takes part."
+            f" When {THREADS_ENV} is not set, use a default that you choose for this machine and"
+            f" these graphs. Only the runs without {THREADS_ENV} count for the acceptance criteria."
+        )
+        if thread_counts:
+            rule += (
+                f" The harness also runs the program with {THREADS_ENV} set to"
+                f" {_and_list(thread_counts)} and reports those speedups."
+            )
+        rules.append(rule)
+    rules.append(
+        "- Return a single ```cpp code block with the complete program, no explanation."
+    )
+    return "\n".join(rules)
+
+
+def build_initial_prompt(
+    sequential_code: str, setup: str, thread_counts: list[int] | None = None
+) -> str:
     """Build the first prompt asking for a parallel BFS."""
     criteria = acceptance_criteria_text()
+    requirements = requirements_text(
+        '- The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).',
+        thread_counts,
+    )
     return f"""You are an expert C++ programmer. Parallelize the following BFS implementation using std::thread.
 
 Test setup:
@@ -686,15 +980,7 @@ Guidelines for parallel graph algorithms:
 - Partition the current frontier into contiguous blocks, one per thread, rather than handing out single vertices through a shared queue.
 
 Requirements:
-- The program must read the graph from stdin in the same format: first line "N M" (vertex count and edge count), then M lines of "u v" (undirected edges).
-- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.
-- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.
-- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
-- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.
-- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.
-- Use "\\n" for line breaks in the output, not std::endl.
-- Use std::thread for parallelism. No OpenMP, no TBB.
-- Return a single ```cpp code block with the complete program, no explanation.
+{requirements}
 
 Sequential implementation:
 ```cpp
@@ -793,6 +1079,11 @@ def describe_results(evaluation: dict) -> list[str]:
                     )
                     if speedup < r["speedup_threshold"]:
                         lines.append("  WARNING: below the required speedup threshold")
+                if r.get("thread_runs"):
+                    lines.append(
+                        f"  Speedup with {THREADS_ENV} set (reported only, not scored): "
+                        + ", ".join(thread_run_text(t) for t in r["thread_runs"])
+                    )
     return lines
 
 
@@ -818,6 +1109,7 @@ def build_refine_prompt(
     evaluation: dict,
     setup: str,
     best: tuple[int, dict] | None = None,
+    thread_counts: list[int] | None = None,
 ) -> str:
     """Build the retry prompt with evaluation feedback.
 
@@ -864,6 +1156,10 @@ def build_refine_prompt(
         lines.extend(describe_results(best_evaluation))
     feedback = "\n".join(lines)
     criteria = acceptance_criteria_text()
+    requirements = requirements_text(
+        '- Read from stdin: first line "N M", then M lines "u v" (undirected edges).',
+        thread_counts,
+    )
 
     return f"""The following parallel BFS implementation has issues that need to be fixed.
 
@@ -876,15 +1172,7 @@ Test setup:
 {criteria}
 
 Requirements:
-- Read from stdin: first line "N M", then M lines "u v" (undirected edges).
-- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.
-- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.
-- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.
-- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.
-- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.
-- Use "\\n" for line breaks in the output, not std::endl.
-- Use std::thread for parallelism. No OpenMP, no TBB.
-- Return a single ```cpp code block with the complete program, no explanation.
+{requirements}
 
 Sequential reference:
 ```cpp
@@ -973,19 +1261,85 @@ def print_summary_table(summary: dict) -> None:
     print(f"{'=' * width}")
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Command line options."""
+    parser = argparse.ArgumentParser(description="Run every trial for every model.")
+    parser.add_argument(
+        "graph_n",
+        nargs="?",
+        type=int,
+        default=gen_graphs.DEFAULT_N,
+        help="vertices per test graph",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=MODELS,
+        metavar="MODEL",
+        help=f"models to run (default: {' '.join(MODELS)})",
+    )
+    parser.add_argument(
+        "--thinking",
+        action="store_true",
+        help="extended thinking for Claude models, with their largest output limit",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=EFFORTS,
+        help="effort of thinking Claude models (default: each model's own)",
+    )
+    parser.add_argument(
+        "--thread-env",
+        action="store_true",
+        help=f"programs read {THREADS_ENV} and are also timed at each --thread-counts value",
+    )
+    parser.add_argument(
+        "--thread-counts",
+        type=int,
+        nargs="*",
+        default=THREAD_COUNTS,
+        metavar="K",
+        help="thread counts for --thread-env and --thread-costs (default: 4 8 16)",
+    )
+    parser.add_argument(
+        "--thread-costs",
+        action="store_true",
+        help="measure thread start-up and barrier costs once and add them to the test setup",
+    )
+    args = parser.parse_args(argv)
+    unknown = [
+        m for m in args.models if m not in CLAUDE_MODELS and not m.startswith("gemini")
+    ]
+    if unknown:
+        parser.error(f"unknown models: {' '.join(unknown)}")
+    if any(k < 1 for k in args.thread_counts):
+        parser.error("--thread-counts must be positive")
+    if args.thread_costs and not args.thread_counts:
+        parser.error("--thread-costs needs at least one thread count")
+    return args
+
+
 def main() -> None:
     """Run all trials for every model and save results."""
+    args = parse_args()
+    models = args.models
+    claude = {
+        m: claude_settings(m, args.thinking, args.effort)
+        for m in models
+        if m.startswith("claude")
+    }
+    thread_counts = args.thread_counts if args.thread_env else None
     load_dotenv()
     required = {
         "GEMINI_API_KEY" if m.startswith("gemini") else "ANTHROPIC_API_KEY"
-        for m in MODELS
+        for m in models
     }
     missing = sorted(k for k in required if not os.environ.get(k))
     if missing:
         print(f"Missing API key(s) in .env: {', '.join(missing)}")
         return
 
-    graph_n = int(sys.argv[1]) if len(sys.argv) > 1 else gen_graphs.DEFAULT_N
+    graph_n = args.graph_n
     inputs_dir = gen_graphs.output_dir_for(graph_n)
 
     inputs_dir.mkdir(parents=True, exist_ok=True)
@@ -1008,7 +1362,12 @@ def main() -> None:
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
     hw_threads = hardware_threads()
-    setup = test_setup_text(graph_sizes(inputs), hw_threads)
+    cores = physical_cores() if args.thread_env else None
+    thread_costs = (
+        measure_thread_costs(args.thread_counts) if args.thread_costs else None
+    )
+    setup = test_setup_text(graph_sizes(inputs), hw_threads, cores, thread_costs)
+    print(f"Claude requests: {claude}")
     print(f"Test setup given to the models:\n{setup}")
 
     print(
@@ -1034,7 +1393,7 @@ def main() -> None:
         out_path.write_text(
             json.dumps(
                 {
-                    "models": MODELS,
+                    "models": models,
                     "num_trials": NUM_TRIALS,
                     "max_iterations": MAX_ITERATIONS,
                     "graph_n": graph_n,
@@ -1043,6 +1402,12 @@ def main() -> None:
                     "skip_after_timeout": True,
                     "memory_limit_gb": MEMORY_LIMIT_GB,
                     "max_output_tokens": MAX_OUTPUT_TOKENS,
+                    "thinking": args.thinking,
+                    "claude_settings": claude,
+                    "thread_env": args.thread_env,
+                    "thread_counts": thread_counts,
+                    "physical_cores": cores,
+                    "thread_costs_us": thread_costs,
                     "seq_reps": SEQ_REPS,
                     "par_reps": PAR_REPS,
                     "sequential_baseline_startup": baseline_record(startup_baseline),
@@ -1053,7 +1418,7 @@ def main() -> None:
         )
         return out_path
 
-    for model in MODELS:
+    for model in models:
         print(f"\n{'#' * 50}")
         print(f"MODEL: {model}")
         print(f"{'#' * 50}")
@@ -1065,7 +1430,7 @@ def main() -> None:
 
             history = []
             parallel_code = ""
-            prompt = build_initial_prompt(sequential_code, setup)
+            prompt = build_initial_prompt(sequential_code, setup, thread_counts)
             trial_success = False
             best_iteration = None
             best_rank = None
@@ -1076,7 +1441,7 @@ def main() -> None:
                 print(f"\n=== Iteration {iteration} ===")
 
                 try:
-                    response = call_model(model, prompt)
+                    response, usage = call_model(model, prompt, claude.get(model))
                 except Exception as e:
                     # Retries exhausted: end this trial as API_ERROR, keep the run going.
                     api_error = f"{type(e).__name__}: {e}"
@@ -1093,13 +1458,14 @@ def main() -> None:
                     raise
                 print(f"  baseline: {baseline_summary(seq_data)}")
                 parallel_code = extract_cpp(response)
-                evaluation = evaluate(parallel_code, seq_data, inputs)
+                evaluation = evaluate(parallel_code, seq_data, inputs, thread_counts)
 
                 history.append(
                     {
                         "iteration": iteration,
                         "prompt": prompt,
                         "response": response,
+                        "usage": usage,
                         "baseline": baseline_record(seq_data),
                         "evaluation": evaluation,
                     }
@@ -1130,6 +1496,9 @@ def main() -> None:
                     print(
                         f"  {name}: {ok_str} | compile={r['compile_ok']} tsan={r['tsan_clean']} match={r['output_matches']} par={par_ms} seq={seq_ms}"
                     )
+                    if r.get("thread_runs"):
+                        runs_text = ", ".join(map(thread_run_text, r["thread_runs"]))
+                        print(f"    {runs_text}")
 
                 if all_ok:
                     print(
@@ -1145,7 +1514,12 @@ def main() -> None:
                         if finished_everywhere(best_evaluation):
                             best = (best_iteration, best_evaluation)
                     prompt = build_refine_prompt(
-                        sequential_code, parallel_code, evaluation, setup, best
+                        sequential_code,
+                        parallel_code,
+                        evaluation,
+                        setup,
+                        best,
+                        thread_counts,
                     )
 
             if api_error is not None:
@@ -1180,14 +1554,14 @@ def main() -> None:
     print(f"\n{'=' * 50}")
     print("TRIAL LOG")
     print(f"{'=' * 50}")
-    for model in MODELS:
+    for model in models:
         print(f"\n  {model}")
         for t in (x for x in all_trials if x["model"] == model):
             status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
             print(f"    Trial {t['trial']:>2}: {status} - {t['iterations_used']} iter.")
 
     # Aggregate summary
-    summary = compute_summary(all_trials, MODELS)
+    summary = compute_summary(all_trials, models)
     print_summary_table(summary)
 
     # Save full results JSON
