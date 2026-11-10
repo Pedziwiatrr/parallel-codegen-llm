@@ -165,6 +165,7 @@ int main() {
     }
     // Levels lie one after another in the queue. Level d starts at level_start[d].
     std::vector<int> level_start;
+    level_start.reserve(N + 1);
     int head = 0;
     for (;;) {
         int level_end = tail.load(std::memory_order_relaxed);
