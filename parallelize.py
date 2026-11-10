@@ -9,9 +9,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-try:  # Linux only; on Windows this module is imported just to analyse run files
+try:  # Linux only, on Windows this module only analyses run files
     import resource
-except ImportError:  # pragma: no cover
+except ImportError:
     resource = None
 
 import anthropic
@@ -23,7 +23,7 @@ from instrument import OUTPUT_MARKER, instrument
 
 import gen_graphs
 
-SEQUENTIAL_CPP = Path("experiments/bfs/sequential_v5.cpp")  # v1-v4: sequential.cpp
+SEQUENTIAL_CPP = Path("experiments/bfs/sequential_v5.cpp")  # v1-v4 used sequential.cpp
 RUNS_DIR = Path("runs")
 INPUT_FILES = [
     ("random.txt", "full"),
@@ -35,18 +35,12 @@ INPUT_MODES = dict(INPUT_FILES)
 SPEEDUP_THRESHOLDS = {"random.txt": 1.1, "tree.txt": 1.0, "line.txt": 0.85}
 MAX_ITERATIONS = 8
 NUM_TRIALS = 8
-TIMEOUT_S = 60  # per single run of a binary
-API_TIMEOUT_S = (
-    300  # per model API call; a timeout is retried like a transient API error
-)
-MEMORY_LIMIT_GB = (
-    8  # per benchmark process; a runaway allocation dies instead of hanging the machine
-)
-MAX_OUTPUT_TOKENS = (
-    16000  # a truncated answer costs a whole iteration, so leave room for long code
-)
-SEQ_REPS = 5  # sequential baseline: median of this many runs per graph
-PAR_REPS = 3  # timed parallel run: median of this many runs per graph
+TIMEOUT_S = 60  # per run of a binary
+API_TIMEOUT_S = 300  # per API call, a timeout is retried
+MEMORY_LIMIT_GB = 8  # per process, a runaway allocation dies instead of hanging
+MAX_OUTPUT_TOKENS = 16000  # a truncated answer costs a whole iteration
+SEQ_REPS = 5  # median of this many sequential runs per graph
+PAR_REPS = 3  # median of this many timed parallel runs per graph
 TMP_DIR = Path.home() / ".cache" / "pgllm"
 MODELS = [
     "claude-haiku-4-5-20251001",
@@ -56,7 +50,7 @@ MODELS = [
 ]
 PROMPT_VERSION = 5  # v2-v4 are the commits 6440404, b102c4b and e2c3120
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-# Output limits and effort levels from the API docs, 2026-10-06.
+# output limits and effort levels from the API docs, 2026-10-06
 CLAUDE_MODELS = {
     "claude-haiku-4-5-20251001": {
         "max_tokens": 64000,
@@ -89,11 +83,11 @@ THREAD_COSTS_CPP = Path("experiments/bfs/thread_costs.cpp")
 
 
 class EmptyResponse(RuntimeError):
-    """The API answered without a text block, so there is no program to evaluate."""
+    """An answer without a text block."""
 
 
 def _is_timeout(e: Exception) -> bool:
-    """True for client-side timeouts and connection failures of either SDK (transient, worth a retry)."""
+    """True for timeouts and connection failures of either SDK."""
     name = type(e).__name__.lower()
     return (
         isinstance(e, TimeoutError)
@@ -104,7 +98,7 @@ def _is_timeout(e: Exception) -> bool:
 
 
 def _usage(input_tokens: int, output_tokens: int, stop_reason: str) -> dict:
-    """Token counts and stop_reason of one response, logged when it hit max_tokens."""
+    """Token counts and stop reason of one response."""
     if stop_reason == "max_tokens":
         print(f"  stop_reason max_tokens after {output_tokens} output tokens")
     return {
@@ -115,7 +109,7 @@ def _usage(input_tokens: int, output_tokens: int, stop_reason: str) -> dict:
 
 
 def _call_gemini(model_name: str, prompt: str) -> tuple[str, list[dict]]:
-    """Call Gemini with retries on transient API errors and timeouts."""
+    """Call Gemini, retrying transient errors and timeouts."""
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"],
         http_options={"timeout": API_TIMEOUT_S * 1000},  # milliseconds
@@ -171,7 +165,7 @@ def claude_settings(
 
 
 def _status_code(e: Exception) -> int | None:
-    """Status code of an API error, read from its type for errors inside a stream."""
+    """Status code of an API error, also of one inside a stream."""
     body = getattr(e, "body", None)
     kind = body.get("error", {}).get("type") if isinstance(body, dict) else None
     stream_codes = {"overloaded_error": 529, "rate_limit_error": 429}
@@ -181,21 +175,21 @@ def _status_code(e: Exception) -> int | None:
 def _call_claude(
     model_name: str, prompt: str, settings: dict
 ) -> tuple[str, list[dict]]:
-    """Call Claude with retries on transient API errors and timeouts."""
+    """Call Claude, retrying transient errors and timeouts."""
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).with_options(
         timeout=API_TIMEOUT_S,
-        max_retries=0,  # the loop below is the only retry policy
+        max_retries=0,  # retries only in the loop below
     )
     request = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt}],
         **settings,
     }
-    usage = []  # every response, also the empty ones that are retried
+    usage = []  # every response, also retried empty ones
     for attempt in range(5):
         try:
             if settings["max_tokens"] > MAX_OUTPUT_TOKENS:
-                # Long answers must be streamed.
+                # long answers must be streamed
                 with client.messages.stream(**request) as stream:
                     message = stream.get_final_message()
             else:
@@ -224,7 +218,7 @@ def _call_claude(
                     e,
                     (
                         anthropic.APIConnectionError,  # includes APITimeoutError
-                        EmptyResponse,  # the same prompt usually answers with code on a retry
+                        EmptyResponse,  # a retry usually returns code
                     ),
                 )
             ):
@@ -238,7 +232,7 @@ def _call_claude(
 def call_model(
     model_name: str, prompt: str, settings: dict | None = None
 ) -> tuple[str, list[dict]]:
-    """Route the prompt to the right provider. Returns the text and the usage of each response."""
+    """Answer text and usage of every response, from the right provider."""
     if model_name.startswith("gemini"):
         return _call_gemini(model_name, prompt)
     if model_name.startswith("claude"):
@@ -246,7 +240,7 @@ def call_model(
     raise ValueError(f"Unknown model: {model_name}")
 
 
-# Ordered from most to least severe, used by dominant_failure().
+# most to least severe
 _OUTCOME_PRIORITY = [
     "COMPILE_FAIL",
     "INSTRUMENT_FAIL",
@@ -263,7 +257,7 @@ _OUTCOME_PRIORITY = [
 
 
 def speedup_of(entry: dict) -> float | None:
-    """Sequential traversal time over the scored parallel time (traversal + output-section excess)."""
+    """Sequential traversal time over the scored parallel time."""
     scored = entry["parallel_scored_ms"]
     if scored is None:
         return None
@@ -278,7 +272,7 @@ def compute_outcome(entry: dict) -> str:
         return "INSTRUMENT_FAIL"
     if entry.get("skipped") in ("earlier_timeout", "earlier_oom"):
         return "SKIPPED"
-    # Before the race check: a sanitizer out-of-memory abort also prints "ThreadSanitizer".
+    # before the race check, a sanitizer OOM abort also prints "ThreadSanitizer"
     if entry.get("oom"):
         return "OOM"
     if "ThreadSanitizer" in entry["tsan_stderr"]:
@@ -292,7 +286,7 @@ def compute_outcome(entry: dict) -> str:
     if entry["mode"] == "full":
         speedup = speedup_of(entry)
         if speedup is None:
-            # The program ran and matched, but printed no BENCH_MS line: nothing to score.
+            # matched but printed no BENCH_MS line
             return "NO_TIMING"
         if speedup < entry["speedup_threshold"]:
             return "SLOWER"
@@ -309,7 +303,7 @@ def dominant_failure(evaluation: dict) -> str:
 
 
 def iteration_rank(evaluation: dict) -> tuple[int, float]:
-    """Sort key for the best iteration so far: lower is better."""
+    """Sort key for the best iteration, lower is better."""
     severity = _OUTCOME_PRIORITY.index(dominant_failure(evaluation))
     total_ms = sum(
         e["parallel_scored_ms"]
@@ -346,7 +340,7 @@ def compile_cpp(source_path: Path, out_path: Path, tsan: bool) -> tuple[bool, st
     return result.returncode == 0, result.stderr
 
 
-# Stderr fragments left by a process that died for lack of memory rather than a logic error.
+# stderr fragments of a process that ran out of memory
 _OOM_SIGNATURES = (
     "std::bad_alloc",
     "bad_array_new_length",
@@ -363,16 +357,14 @@ def _looks_like_oom(returncode: int, stderr: str) -> bool:
     """True when a child died because it ran out of memory."""
     if returncode == 0:
         return False
-    if (
-        returncode == -9
-    ):  # SIGKILL, which is how the kernel out-of-memory killer terminates a process
+    if returncode == -9:  # SIGKILL from the kernel OOM killer
         return True
     low = stderr.lower()
     return any(sig in low for sig in _OOM_SIGNATURES)
 
 
 def _limit_address_space() -> None:
-    """Child-side hook: cap this process at MEMORY_LIMIT_GB of address space."""
+    """Cap the child process at MEMORY_LIMIT_GB of address space."""
     limit = MEMORY_LIMIT_GB * 1024**3
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
@@ -384,11 +376,10 @@ def run_binary(
     tsan: bool = False,
     threads: int | None = None,
 ) -> tuple[str, str, float, bool, bool]:
-    """Run a binary on an input file and time it, capped at MEMORY_LIMIT_GB of memory.
+    """Run a binary on an input file, timed and capped at MEMORY_LIMIT_GB.
 
-    A plain binary is capped with RLIMIT_AS. A ThreadSanitizer binary cannot be: it reserves tens of
-    terabytes of address space for its shadow memory and fails at start-up under any RLIMIT_AS or
-    RLIMIT_DATA, so it is capped by the sanitizer's own allocator and resident-set limits instead.
+    A TSan binary reserves terabytes for shadow memory and fails under RLIMIT_AS,
+    so it is capped by the sanitizer's own limits.
     Returns (stdout, stderr, duration_ms, timed_out, out_of_memory).
     """
     env = {k: v for k, v in os.environ.items() if k != THREADS_ENV}
@@ -442,7 +433,7 @@ _STDOUT_RE = re.compile(
 
 
 def stdout_before_marker(source: str) -> bool:
-    """Check whether the source writes to stdout before the output marker (comments ignored)."""
+    """True if the source writes to stdout before the output marker."""
     lines = source.splitlines()
     marker = next((i for i, l in enumerate(lines) if l.strip() == OUTPUT_MARKER), None)
     if marker is None:
@@ -454,7 +445,7 @@ def stdout_before_marker(source: str) -> bool:
 
 
 def median_or_none(values: list) -> float | None:
-    """Median of a list of timings; None if the list is empty or any measurement is missing."""
+    """Median of the timings, None if the list is empty or a value is missing."""
     if not values or any(v is None for v in values):
         return None
     return float(statistics.median(values))
@@ -475,10 +466,9 @@ def reference_distances(stdout: str) -> dict[int, int]:
 
 
 def compare_output(expected: dict[int, int], stdout: str) -> dict:
-    """Compare the printed (vertex, distance) lines with the reference, in any order.
+    """Compare printed (vertex, distance) lines with the reference in any order.
 
-    extra counts every line beyond one per reachable vertex: unreadable lines, unreachable
-    vertices and repeated vertices (also counted in duplicates).
+    extra counts unreadable, unreachable and repeated lines, repeats also in duplicates.
     """
     lines = stdout.splitlines()
     printed: dict[int, int] = {}
@@ -590,9 +580,9 @@ def thread_run_text(t: dict) -> str:
 def measure_sequential(
     sequential_binary: Path, inputs: list[Path]
 ) -> dict[str, tuple[str, float, float, dict]]:
-    """Run the instrumented sequential binary SEQ_REPS times per input.
+    """SEQ_REPS runs of the instrumented sequential binary per input.
 
-    Returns {name: (stdout, median bench ms, median print ms, {"traversal": [...], "print": [...]})}.
+    Returns {name: (stdout, median traversal ms, median print ms, raw runs)}.
     """
     data = {}
     for inp in inputs:
@@ -617,7 +607,7 @@ def measure_sequential(
 def measure_baseline(
     sequential_binary: Path, inputs: list[Path]
 ) -> dict[str, tuple[str, float, float, dict]]:
-    """measure_sequential with one retry; raises if a timer line is still missing."""
+    """measure_sequential with one retry, raises if a timer line is still missing."""
     for _ in range(2):
         seq_data = measure_sequential(sequential_binary, inputs)
         if all(
@@ -631,7 +621,7 @@ def measure_baseline(
 
 
 def baseline_record(seq_data: dict[str, tuple[str, float, float, dict]]) -> dict:
-    """JSON-friendly copy of a baseline measurement (medians and raw runs, no stdout)."""
+    """Baseline medians and raw runs for JSON, without stdout."""
     return {
         name: {"traversal_ms": ms, "print_ms": print_ms, **runs}
         for name, (_, ms, print_ms, runs) in seq_data.items()
@@ -652,7 +642,7 @@ def evaluate(
     inputs: list[Path],
     thread_counts: list[int] | None = None,
 ) -> dict:
-    """Compile a generated source and check it on every graph against the sequential reference."""
+    """Compile a generated program and check it on every graph."""
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     parallel_src = TMP_DIR / "parallel.cpp"
     parallel_src.write_text(parallel_cpp_source)
@@ -685,7 +675,7 @@ def evaluate(
                     instrument_error = "instrumented_compile_fail"
 
     results = {}
-    # After the first timeout or out-of-memory kill in an iteration the remaining graphs are not run.
+    # after a timeout or OOM kill the remaining graphs are not run
     abort_seen = False
     abort_reason = ""
     stalled = set()  # thread counts that timed out or ran out of memory
@@ -714,11 +704,10 @@ def evaluate(
             "parallel_scored_ms": None,
             "parallel_ms_runs": [],
             "print_ms_runs": [],
-            # "tsan_timeout" / "tsan_oom": timed runs skipped because this graph's TSan run
-            # timed out or ran out of memory; "earlier_timeout" / "earlier_oom": graph not run
-            # at all because an earlier graph did
+            # tsan_timeout or tsan_oom: TSan run failed, timed runs skipped
+            # earlier_timeout or earlier_oom: an earlier graph failed, not run
             "skipped": None,
-            # "tsan_run" / "timed_run": which run exceeded MEMORY_LIMIT_GB, if any
+            # tsan_run or timed_run: the run that exceeded MEMORY_LIMIT_GB
             "oom": None,
         }
 
@@ -764,7 +753,7 @@ def evaluate(
                 entry["parallel_ms"] = float(TIMEOUT_S * 1000)
                 entry["print_excess_ms"] = 0.0
             elif entry["oom"]:
-                pass  # a partial median would misrepresent a run that never finished
+                pass  # no median of a run that never finished
             else:
                 entry["parallel_ms"] = median_or_none(entry["parallel_ms_runs"])
                 entry["print_ms"] = median_or_none(entry["print_ms_runs"])
@@ -816,7 +805,7 @@ def graph_sizes(inputs: list[Path]) -> dict[str, tuple[int, int]]:
 
 
 def hardware_threads() -> int:
-    """CPUs this process may run on (honours taskset, unlike std::thread::hardware_concurrency())."""
+    """CPUs this process may run on, honouring taskset."""
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0))
     return os.cpu_count() or 1
@@ -885,7 +874,7 @@ def test_setup_text(
     cores: int | None = None,
     costs: dict[str, dict[int, float]] | None = None,
 ) -> str:
-    """The 'Test setup' section shared by the initial and the refine prompt."""
+    """Test setup section of both prompts."""
     graphs = "; ".join(f"{name} N={n} M={m}" for name, (n, m) in sizes.items())
     on_cores = f" on {cores} physical cores" if cores else ""
     text = (
@@ -901,7 +890,7 @@ def test_setup_text(
 
 
 def acceptance_criteria_text() -> str:
-    """The 'Acceptance criteria' section, generated from the thresholds so it cannot drift from the code."""
+    """Acceptance criteria section, built from the thresholds."""
     full = [name for name, mode in INPUT_FILES if mode == "full"]
     correctness_only = [name for name, mode in INPUT_FILES if mode != "full"]
     speeds = ", ".join(
@@ -922,7 +911,7 @@ def acceptance_criteria_text() -> str:
 
 
 def requirements_text(input_line: str, thread_counts: list[int] | None = None) -> str:
-    """The 'Requirements' list shared by both prompts."""
+    """Requirements list of both prompts."""
     rules = [
         input_line,
         '- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.',
@@ -989,7 +978,7 @@ Sequential implementation:
 
 
 def describe_results(evaluation: dict) -> list[str]:
-    """Per-graph feedback lines for an evaluation whose program compiled and was instrumented."""
+    """Feedback lines per graph for a program that compiled and was instrumented."""
     lines = []
     for name, r in evaluation.items():
         lines.append(f"Input: {name}")
@@ -1113,8 +1102,7 @@ def build_refine_prompt(
 ) -> str:
     """Build the retry prompt with evaluation feedback.
 
-    best: (iteration, evaluation) of the best earlier iteration of this trial. Pass it when the
-    current attempt timed out, so the model learns that an earlier version ran to completion.
+    best is an earlier finished (iteration, evaluation), given after a timeout.
     """
     lines = []
     first = next(iter(evaluation.values()))
@@ -1443,7 +1431,7 @@ def main() -> None:
                 try:
                     response, usage = call_model(model, prompt, claude.get(model))
                 except Exception as e:
-                    # Retries exhausted: end this trial as API_ERROR, keep the run going.
+                    # retries exhausted, end the trial as API_ERROR and go on
                     api_error = f"{type(e).__name__}: {e}"
                     print(
                         f"  API error on trial {trial} iteration {iteration}: {api_error}"
@@ -1548,9 +1536,8 @@ def main() -> None:
                 trial_record["best_iteration"] = best_iteration
                 trial_record["best_outcome"] = best_outcome
             all_trials.append(trial_record)
-            save_results()  # incremental: the run file always holds every completed trial
+            save_results()  # the run file holds every completed trial
 
-    # Per-trial status log
     print(f"\n{'=' * 50}")
     print("TRIAL LOG")
     print(f"{'=' * 50}")
@@ -1560,15 +1547,12 @@ def main() -> None:
             status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
             print(f"    Trial {t['trial']:>2}: {status} - {t['iterations_used']} iter.")
 
-    # Aggregate summary
     summary = compute_summary(all_trials, models)
     print_summary_table(summary)
 
-    # Save full results JSON
     out_path = save_results()
     print(f"\nResults  : {out_path}")
 
-    # Save summary JSON
     summary_path = RUNS_DIR / f"{run_ts}_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2))
     print(f"Summary  : {summary_path}")

@@ -15,7 +15,7 @@ sys.modules["google"].genai = sys.modules["google.genai"]
 sys.modules["dotenv"].load_dotenv = lambda *a, **k: None
 
 ROOT = Path(__file__).resolve().parents[2]
-os.chdir(ROOT)  # the pipeline's paths are relative to the repository root
+os.chdir(ROOT)  # pipeline paths are relative to the repo root
 sys.path.insert(0, str(ROOT))
 
 import gen_graphs  # noqa: E402
