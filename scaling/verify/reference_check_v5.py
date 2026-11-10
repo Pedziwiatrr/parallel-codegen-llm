@@ -1,4 +1,4 @@
-"""Scores the v5 reference BFS like the v5 pipeline, with 4, 8 and 16 threads."""
+"""Scores the v5 reference BFS like the v6 pipeline, with 4, 8 and 16 threads."""
 
 import argparse
 import csv
@@ -49,7 +49,7 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
-    assert P.PROMPT_VERSION == 5, "this script needs the v5 pipeline"
+    assert P.PROMPT_VERSION == 6, "this script needs the v6 pipeline"
     TMP.mkdir(parents=True, exist_ok=True)
     inputs = [args.inputs / name for name, _ in P.INPUT_FILES]
     missing = [str(p) for p in inputs if not p.exists()]

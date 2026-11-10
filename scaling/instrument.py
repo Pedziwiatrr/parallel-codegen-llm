@@ -1,7 +1,8 @@
+import re
 import shutil
 from pathlib import Path
 
-from instrument_common import INCLUDES, find_read_loop_end, strip_comments
+from instrument_common import INCLUDES, find_read_loop, strip_comments
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -10,10 +11,13 @@ OUT_DIR = HERE / "instrumented"
 SEQ_SRC = ROOT / "experiments/bfs/sequential.cpp"
 
 OUTPUT_MARKER = "// OUTPUT"
+# BENCH_MS covers main from its first statement to the marker, minus the edge-reading loop
 START_LINE = "    auto bench_t0 = std::chrono::steady_clock::now(); // BENCH"
+READ_START_LINE = "    auto bench_r0 = std::chrono::steady_clock::now(); // BENCH"
+READ_END_LINE = "    auto bench_r1 = std::chrono::steady_clock::now(); // BENCH"
 STOP_LINES = [
     "    auto bench_t1 = std::chrono::steady_clock::now(); // BENCH",
-    "    std::fprintf(stderr, \"BENCH_MS %.3f\\n\", std::chrono::duration<double, std::milli>(bench_t1 - bench_t0).count()); // BENCH",
+    "    std::fprintf(stderr, \"BENCH_MS %.3f\\n\", std::chrono::duration<double, std::milli>((bench_t1 - bench_t0) - (bench_r1 - bench_r0)).count()); // BENCH",
 ]
 END_LINES = [
     "    std::cout.flush(); // BENCH",
@@ -26,7 +30,11 @@ def instrument(text: str) -> str:
     code = strip_comments(lines)  # anchors other than the marker must not match inside a comment
 
     last_include = max(i for i, l in enumerate(code) if l.lstrip().startswith("#include"))
-    read_end = find_read_loop_end(lines)
+    main_line = next(i for i, l in enumerate(code) if re.search(r"\bint\s+main\s*\(", l))
+    brace = next(i for i in range(main_line, len(code)) if "{" in code[i])
+    # code after the brace on the same line must also be timed
+    col = lines[brace].index("{", lines[brace].index("main") if brace == main_line else 0) + 1
+    read_start, read_end = find_read_loop(lines)
     last_return = max(i for i, l in enumerate(code) if l.strip() == "return 0;")
     # A program may carry several markers, typically one on an early-exit path and one before the
     # real printing section. Take the last marker that precedes the final "return 0;".
@@ -39,7 +47,7 @@ def instrument(text: str) -> str:
             f"no {OUTPUT_MARKER} marker between the edge-reading loop and the final return"
         )
     marker = candidates[-1]
-    assert last_include < read_end < marker < last_return
+    assert last_include < brace < read_start < read_end < marker < last_return
 
     out = []
     for i, line in enumerate(lines):
@@ -47,11 +55,16 @@ def instrument(text: str) -> str:
             out.extend(STOP_LINES)
         if i == last_return:
             out.extend(END_LINES)
-        out.append(line)
+        if i == read_start:
+            out.append(READ_START_LINE)
+        if i == brace:
+            out += [line[:col], START_LINE] + ([line[col:]] if line[col:].strip() else [])
+        else:
+            out.append(line)
         if i == last_include:
             out.extend(INCLUDES)
         if i == read_end:
-            out.append(START_LINE)
+            out.append(READ_END_LINE)
     return "\n".join(out) + "\n"
 
 

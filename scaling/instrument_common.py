@@ -44,6 +44,11 @@ def strip_comments(lines: list[str]) -> list[str]:
 
 
 def find_read_loop_end(lines: list[str]) -> int:
+    return find_read_loop(lines)[1]
+
+
+def find_read_loop(lines: list[str]) -> tuple[int, int]:
+    """First and last line of the edge-reading for loop."""
     code = strip_comments(lines)
     cin_idx = next(i for i, l in enumerate(code) if "std::cin >> u >> v" in l)
     for_idx = next(
@@ -53,5 +58,5 @@ def find_read_loop_end(lines: list[str]) -> int:
     for i in range(for_idx, len(code)):
         depth += code[i].count("{") - code[i].count("}")
         if depth == 0 and i > for_idx:
-            return i
+            return for_idx, i
     raise ValueError("end of the edge-reading loop not found")

@@ -48,7 +48,7 @@ MODELS = [
     "gemini-2.5-flash",
     "claude-opus-5-5",
 ]
-PROMPT_VERSION = 5  # v2-v4 are the commits 6440404, b102c4b and e2c3120
+PROMPT_VERSION = 6  # v2-v5 are the commits 6440404, b102c4b, e2c3120 and 8ec0715
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # output limits and effort levels from the API docs, 2026-10-06
 CLAUDE_MODELS = {
@@ -905,7 +905,7 @@ def acceptance_criteria_text() -> str:
         f"- No data races reported by ThreadSanitizer, and every run finishes within {TIMEOUT_S} s.\n"
         "- The printed (vertex, distance) pairs match the sequential program: every reachable vertex"
         " exactly once, with its distance from vertex 0.\n"
-        "- Speedup over the sequential program, measuring only the traversal:"
+        "- Speedup over the sequential program, timed without the edge-reading loop:"
         f" {speeds}; {rest}."
     )
 
@@ -914,10 +914,10 @@ def requirements_text(input_line: str, thread_counts: list[int] | None = None) -
     """Requirements list of both prompts."""
     rules = [
         input_line,
-        '- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness inserts its timer right after this loop, so do not replace it with your own input reader.',
+        '- Read all edges directly in main, inside a for loop containing "std::cin >> u >> v" written exactly like this, as the sequential implementation does. The harness leaves only this loop out of its timer, so do not replace it with your own input reader. Inside this loop only read the edges and add them to the graph.',
         "- Visit all vertices reachable from vertex 0 and find the distance of each one from vertex 0 (the number of edges on a shortest path). The output is one line per reachable vertex: the vertex and its distance separated by a space, as the sequential implementation prints them. Print every reachable vertex exactly once and no other lines. Line order does not matter because the harness compares the set of (vertex, distance) pairs, not their sequence.",
         "- Do not write anything to stdout during the traversal. Collect the results and print them at the end. Put a line containing only // OUTPUT immediately before the section that prints the pairs. If main has an early exit, the marker before the final printing section is the one that counts. The marker is a C++ comment; the program must not print it.",
-        '- The harness measures time from the end of input reading to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints.',
+        '- The harness measures time from the start of main to the "// OUTPUT" line. All traversal work, including finding the distances, must happen before it, and the section after it only prints. Everything in main except the edge-reading loop counts, and no threads may be started and no work done before main, for example in constructors of global objects.',
         '- End main with "return 0;" on a line of its own after the printing section. Every run on the test graphs must reach this line, so do not end the program with exit(), _exit() or abort(). The harness stops its output timer there.',
         '- Make main the last function in the file. Put the edge-reading for loop, the // OUTPUT line and the final "return 0;" directly in the body of main, not inside a nested block such as an if, a loop, a lambda or a pair of braces. No code that writes to stdout may come before the // OUTPUT line anywhere in the file, not even in a helper function that is only called after it.',
         '- Use "\\n" for line breaks in the output, not std::endl.',
@@ -1044,7 +1044,7 @@ def describe_results(evaluation: dict) -> list[str]:
                     lines.append(f"  Example wrong distances: {examples}")
             if r["parallel_ms"] is not None:
                 lines.append(
-                    f"  Traversal: parallel {r['parallel_ms']:.1f} ms,"
+                    f"  Measured time: parallel {r['parallel_ms']:.1f} ms,"
                     f" sequential {r['sequential_ms']:.1f} ms"
                 )
                 if r["print_excess_ms"]:
