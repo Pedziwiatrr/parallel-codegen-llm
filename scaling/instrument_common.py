@@ -57,6 +57,7 @@ def find_read_loop(lines: list[str]) -> tuple[int, int]:
     depth = 0
     for i in range(for_idx, len(code)):
         depth += code[i].count("{") - code[i].count("}")
-        if depth == 0 and i > for_idx:
+        # braces that open and close on the for line end the loop on that line
+        if depth == 0 and (i > for_idx or "{" in code[i]):
             return for_idx, i
     raise ValueError("end of the edge-reading loop not found")

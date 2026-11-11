@@ -47,7 +47,7 @@ def instrument(text: str) -> str:
             f"no {OUTPUT_MARKER} marker between the edge-reading loop and the final return"
         )
     marker = candidates[-1]
-    assert last_include < brace < read_start < read_end < marker < last_return
+    assert last_include < brace < read_start <= read_end < marker < last_return
 
     out = []
     for i, line in enumerate(lines):
