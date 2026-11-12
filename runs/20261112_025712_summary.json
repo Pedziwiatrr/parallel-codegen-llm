@@ -1,0 +1,19 @@
+{
+  "models": [
+    "claude-opus-5-5"
+  ],
+  "num_trials_per_model": 8,
+  "max_iterations": 8,
+  "per_model": {
+    "claude-opus-5-5": {
+      "num_trials": 8,
+      "successes": 6,
+      "success_rate": 75.0,
+      "mean_iter_to_success": 3.67,
+      "median_iter_to_success": 3.0,
+      "failure_types": {
+        "SLOWER": 2
+      }
+    }
+  }
+}
