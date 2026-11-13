@@ -1173,7 +1173,9 @@ Previous parallel attempt (fix this):
 ```"""
 
 
-def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
+def compute_summary(
+    all_trials: list[dict], models: list[str], num_trials: int
+) -> dict:
     """Aggregate trial results per model."""
     per_model = {}
     for model in models:
@@ -1205,7 +1207,7 @@ def compute_summary(all_trials: list[dict], models: list[str]) -> dict:
 
     return {
         "models": models,
-        "num_trials_per_model": NUM_TRIALS,
+        "num_trials_per_model": num_trials,
         "max_iterations": MAX_ITERATIONS,
         "per_model": per_model,
     }
@@ -1267,6 +1269,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"models to run (default: {' '.join(MODELS)})",
     )
     parser.add_argument(
+        "--trials",
+        type=int,
+        default=NUM_TRIALS,
+        help=f"trials per model (default: {NUM_TRIALS})",
+    )
+    parser.add_argument(
         "--thinking",
         action="store_true",
         help="extended thinking for Claude models, with their largest output limit",
@@ -1300,6 +1308,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ]
     if unknown:
         parser.error(f"unknown models: {' '.join(unknown)}")
+    if args.trials < 1:
+        parser.error("--trials must be positive")
     if any(k < 1 for k in args.thread_counts):
         parser.error("--thread-counts must be positive")
     if args.thread_costs and not args.thread_counts:
@@ -1382,7 +1392,7 @@ def main() -> None:
             json.dumps(
                 {
                     "models": models,
-                    "num_trials": NUM_TRIALS,
+                    "num_trials": args.trials,
                     "max_iterations": MAX_ITERATIONS,
                     "graph_n": graph_n,
                     "prompt_version": PROMPT_VERSION,
@@ -1411,9 +1421,9 @@ def main() -> None:
         print(f"MODEL: {model}")
         print(f"{'#' * 50}")
 
-        for trial in range(1, NUM_TRIALS + 1):
+        for trial in range(1, args.trials + 1):
             print(f"\n{'=' * 50}")
-            print(f"TRIAL {trial}/{NUM_TRIALS}  [{model}]")
+            print(f"TRIAL {trial}/{args.trials}  [{model}]")
             print(f"{'=' * 50}")
 
             history = []
@@ -1547,7 +1557,7 @@ def main() -> None:
             status = "PASS" if t["success"] else f"FAIL({t.get('failure_type', '?')})"
             print(f"    Trial {t['trial']:>2}: {status} - {t['iterations_used']} iter.")
 
-    summary = compute_summary(all_trials, models)
+    summary = compute_summary(all_trials, models, args.trials)
     print_summary_table(summary)
 
     out_path = save_results()
