@@ -172,6 +172,12 @@ def _status_code(e: Exception) -> int | None:
     return stream_codes.get(kind) or getattr(e, "status_code", None)
 
 
+def _is_dropped_stream(e: Exception) -> bool:
+    """True for a connection lost while a stream is read."""
+    # the SDK does not wrap these, matched by name for httpx2 and httpx
+    return any(c.__name__ == "TransportError" for c in type(e).__mro__)
+
+
 def _call_claude(
     model_name: str, prompt: str, settings: dict
 ) -> tuple[str, list[dict]]:
@@ -221,6 +227,7 @@ def _call_claude(
                         EmptyResponse,  # a retry usually returns code
                     ),
                 )
+                and not _is_dropped_stream(e)
             ):
                 raise
             wait = 30 * (attempt + 1)
@@ -1173,9 +1180,7 @@ Previous parallel attempt (fix this):
 ```"""
 
 
-def compute_summary(
-    all_trials: list[dict], models: list[str], num_trials: int
-) -> dict:
+def compute_summary(all_trials: list[dict], models: list[str], num_trials: int) -> dict:
     """Aggregate trial results per model."""
     per_model = {}
     for model in models:
