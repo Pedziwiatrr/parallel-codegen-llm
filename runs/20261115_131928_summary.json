@@ -1,0 +1,19 @@
+{
+  "models": [
+    "claude-sonnet-4-6"
+  ],
+  "num_trials_per_model": 3,
+  "max_iterations": 8,
+  "per_model": {
+    "claude-sonnet-4-6": {
+      "num_trials": 3,
+      "successes": 2,
+      "success_rate": 66.7,
+      "mean_iter_to_success": 5,
+      "median_iter_to_success": 5.0,
+      "failure_types": {
+        "SLOWER": 1
+      }
+    }
+  }
+}
