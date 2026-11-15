@@ -1307,6 +1307,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="measure thread start-up and barrier costs once and add them to the test setup",
     )
+    parser.add_argument(
+        "--cores-info",
+        action="store_true",
+        help="add the number of physical cores to the test setup (always on with --thread-env)",
+    )
     args = parser.parse_args(argv)
     unknown = [
         m for m in args.models if m not in CLAUDE_MODELS and not m.startswith("gemini")
@@ -1365,7 +1370,7 @@ def main() -> None:
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
     hw_threads = hardware_threads()
-    cores = physical_cores() if args.thread_env else None
+    cores = physical_cores() if args.thread_env or args.cores_info else None
     thread_costs = (
         measure_thread_costs(args.thread_counts) if args.thread_costs else None
     )
@@ -1408,6 +1413,7 @@ def main() -> None:
                     "thinking": args.thinking,
                     "claude_settings": claude,
                     "thread_env": args.thread_env,
+                    "cores_info": args.cores_info,
                     "thread_counts": thread_counts,
                     "physical_cores": cores,
                     "thread_costs_us": thread_costs,
