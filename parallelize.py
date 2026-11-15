@@ -1310,7 +1310,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cores-info",
         action="store_true",
-        help="add the number of physical cores to the test setup (always on with --thread-env)",
+        help="add the number of physical cores to the test setup (on by default with --thread-env)",
+    )
+    parser.add_argument(
+        "--no-cores-info",
+        action="store_true",
+        help="leave the number of physical cores out of the test setup with --thread-env",
     )
     args = parser.parse_args(argv)
     unknown = [
@@ -1324,6 +1329,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--thread-counts must be positive")
     if args.thread_costs and not args.thread_counts:
         parser.error("--thread-costs needs at least one thread count")
+    if args.cores_info and args.no_cores_info:
+        parser.error("--cores-info and --no-cores-info exclude each other")
     return args
 
 
@@ -1370,7 +1377,8 @@ def main() -> None:
 
     inputs = [inputs_dir / name for name, _ in INPUT_FILES]
     hw_threads = hardware_threads()
-    cores = physical_cores() if args.thread_env or args.cores_info else None
+    with_cores = args.cores_info or (args.thread_env and not args.no_cores_info)
+    cores = physical_cores() if with_cores else None
     thread_costs = (
         measure_thread_costs(args.thread_counts) if args.thread_costs else None
     )
@@ -1414,6 +1422,7 @@ def main() -> None:
                     "claude_settings": claude,
                     "thread_env": args.thread_env,
                     "cores_info": args.cores_info,
+                    "no_cores_info": args.no_cores_info,
                     "thread_counts": thread_counts,
                     "physical_cores": cores,
                     "thread_costs_us": thread_costs,
