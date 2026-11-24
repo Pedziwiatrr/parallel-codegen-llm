@@ -16,7 +16,7 @@ RECHECK_FILE = HERE / "tsan_recheck.csv"
 # Output differed only by repeated vertices. The checkers judged the vertex set, so these are unknown.
 ONLY_DUPLICATES = {"20260906_102507/Haiku/t8/i1", "20260911_011933/Sonnet/t7/i5"}
 
-# USD per million tokens (input, output), checked 2026-10-02. Gemini thinking counts as output.
+# USD per million tokens (input, output). Gemini thinking counts as output.
 PRICES = {
     "claude-haiku-4-5-20251001": (1.00, 5.00),
     "claude-sonnet-4-6": (3.00, 15.00),

@@ -1,6 +1,6 @@
 """Programs of the pipeline runs with the labels the tools gave them, for the cross-verification experiment.
 
-Run from the project root under WSL (parallelize.py needs the API SDKs): python3 crossval/dataset.py
+Run from the project root under WSL: python3 crossval/dataset.py
 """
 
 import hashlib

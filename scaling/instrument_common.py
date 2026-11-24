@@ -7,12 +7,7 @@ INCLUDES = [
 
 
 def strip_comments(lines: list[str]) -> list[str]:
-    """Blank out comments and string literals, one output line per input line.
-
-    Anchors are searched in this copy so that a comment quoting an anchor (a model once wrote
-    // ... literally contains "std::cin >> u >> v") cannot capture the search. Line count is
-    preserved, so an index found here also addresses the original list.
-    """
+    """Blank out comments and string literals, one output line per input line."""
     out = []
     in_block = False
     for line in lines:

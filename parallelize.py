@@ -50,31 +50,34 @@ MODELS = [
 ]
 PROMPT_VERSION = 6  # v2-v5 are the commits 6440404, b102c4b, e2c3120 and 8ec0715
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-# output limits and effort levels from the API docs, 2026-10-06
 CLAUDE_MODELS = {
     "claude-haiku-4-5-20251001": {
         "max_tokens": 64000,
         "thinking": "budget",
         "effort": None,
         "efforts": (),
+        "efforts_no_thinking": (),
     },
     "claude-sonnet-4-6": {
         "max_tokens": 128000,
         "thinking": "adaptive",
         "effort": "high",
         "efforts": ("low", "medium", "high", "max"),
+        "efforts_no_thinking": ("low", "medium", "high", "max"),
     },
     "claude-opus-5": {  # v4 and crossval
         "max_tokens": 128000,
         "thinking": "adaptive",
         "effort": "high",
         "efforts": EFFORTS,
+        "efforts_no_thinking": ("low", "medium", "high"),
     },
     "claude-opus-5-5": {
         "max_tokens": 128000,
         "thinking": "always",
         "effort": "medium",
         "efforts": EFFORTS,
+        "efforts_no_thinking": (),  # thinking cannot be disabled
     },
 }
 THREADS_ENV = "PGLLM_THREADS"
@@ -114,7 +117,9 @@ def _call_gemini(model_name: str, prompt: str) -> tuple[str, list[dict]]:
         api_key=os.environ["GEMINI_API_KEY"],
         http_options={"timeout": API_TIMEOUT_S * 1000},  # milliseconds
     )
-    for attempt in range(8):
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -132,34 +137,40 @@ def _call_gemini(model_name: str, prompt: str) -> tuple[str, list[dict]]:
             )
             return response.text, [usage]
         except Exception as e:
-            if attempt == 7:
+            if attempt == 8:
                 raise
             code = getattr(e, "status_code", None) or getattr(e, "code", None)
             if code not in (429, 503) and not _is_timeout(e):
                 raise
-            wait = 30 * (attempt + 1)
+            wait = 30 * attempt
             print(f"  [{code or type(e).__name__}] retrying in {wait}s...")
             time.sleep(wait)
-    raise RuntimeError("unreachable")
 
 
 def claude_settings(
     model_name: str, thinking: bool = False, effort: str | None = None
 ) -> dict:
-    """Request settings for one Claude model."""
+    """Request settings for one Claude model, ValueError for an effort it rejects."""
     model = CLAUDE_MODELS[model_name]
-    if not thinking and model["thinking"] != "always":
-        return {"max_tokens": MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"}}
-    settings = {"max_tokens": model["max_tokens"]}
-    if model["thinking"] == "budget":
-        budget = model["max_tokens"] - MAX_OUTPUT_TOKENS
-        settings["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    thinking = thinking or model["thinking"] == "always"
+    if not thinking:
+        # effort only when given, as the model's default applies without it
+        settings = {"max_tokens": MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"}}
+        level, levels = effort, model["efforts_no_thinking"]
     else:
-        settings["thinking"] = {"type": "adaptive"}
-    if model["effort"]:
-        level = effort or model["effort"]
-        if level not in model["efforts"]:
-            raise ValueError(f"{model_name} does not accept effort {level}")
+        settings = {"max_tokens": model["max_tokens"]}
+        if model["thinking"] == "budget":
+            budget = model["max_tokens"] - MAX_OUTPUT_TOKENS
+            settings["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        else:
+            settings["thinking"] = {"type": "adaptive"}
+        level, levels = effort or model["effort"], model["efforts"]
+    if level:
+        if level not in levels:
+            raise ValueError(
+                f"{model_name} {'with' if thinking else 'without'} thinking"
+                f" accepts effort {', '.join(levels) or 'none'}, not {level}"
+            )
         settings["output_config"] = {"effort": level}
     return settings
 
@@ -192,7 +203,9 @@ def _call_claude(
         **settings,
     }
     usage = []  # every response, also retried empty ones
-    for attempt in range(5):
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             if settings["max_tokens"] > MAX_OUTPUT_TOKENS:
                 # long answers must be streamed
@@ -215,7 +228,7 @@ def _call_claude(
                 )
             return text, usage
         except Exception as e:
-            if attempt == 4:
+            if attempt == 5:
                 raise
             code = _status_code(e)
             if (
@@ -230,10 +243,9 @@ def _call_claude(
                 and not _is_dropped_stream(e)
             ):
                 raise
-            wait = 30 * (attempt + 1)
+            wait = 30 * attempt
             print(f"  [{code or type(e).__name__}] retrying in {wait}s...")
             time.sleep(wait)
-    raise RuntimeError("unreachable")
 
 
 def call_model(
@@ -1287,7 +1299,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--effort",
         choices=EFFORTS,
-        help="effort of thinking Claude models (default: each model's own)",
+        help="effort of Claude models, also sent without --thinking (default: none"
+        " without --thinking, each model's own with it)",
     )
     parser.add_argument(
         "--thread-env",
@@ -1331,6 +1344,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--thread-costs needs at least one thread count")
     if args.cores_info and args.no_cores_info:
         parser.error("--cores-info and --no-cores-info exclude each other")
+    for m in args.models:
+        if m in CLAUDE_MODELS:
+            try:
+                claude_settings(m, args.thinking, args.effort)
+            except ValueError as e:
+                parser.error(str(e))
     return args
 
 

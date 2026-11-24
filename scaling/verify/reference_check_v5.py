@@ -6,13 +6,7 @@ import os
 import subprocess
 import sys
 import time
-import types
 from pathlib import Path
-
-for mod in ("anthropic", "google", "google.genai", "dotenv"):
-    sys.modules[mod] = types.ModuleType(mod)
-sys.modules["google"].genai = sys.modules["google.genai"]
-sys.modules["dotenv"].load_dotenv = lambda *a, **k: None
 
 ROOT = Path(__file__).resolve().parents[2]
 os.chdir(ROOT)  # pipeline paths are relative to the repo root
