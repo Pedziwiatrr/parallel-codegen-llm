@@ -1,0 +1,18 @@
+--- opus_20261115_114549_t5_i3.cpp
++++ opus_20261115_114549_t5_i3_fixed.cpp
+@@ -193,7 +193,6 @@
+     pool->dist = dist;
+     pool->q = q;
+     pool->N = N > 0 ? N : 0;
+-    pool->start(hw);
+ 
+     for (int i = 0; i < M; i++) {
+         int u, v;
+@@ -201,6 +200,7 @@
+         addEdge(adj[u], v);
+         addEdge(adj[v], u);
+     }
++    pool->start(hw);
+ 
+     pool->mode = 0;
+     pool->dispatch(N >= 65536 ? hw : 1);

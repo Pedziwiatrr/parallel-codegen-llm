@@ -1,0 +1,22 @@
+4 variants: ['opus_20261112_025712_t6_i5_fixed', 'opus_20261113_045650_t2_i3_fixed', 'opus_20261115_114549_t1_i2_fixed', 'opus_20261115_114549_t5_i3_fixed']
+opus_20261112_025712_t6_i5_fixed
+  random.txt        OK       compile True instrument True tsan_clean True matches True speedup 6.13 | original saved OK 6.23
+  tree.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.28 | original saved OK 1.24
+  line.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.55 | original saved OK 1.24
+  disconnected.txt  OK       compile True instrument True tsan_clean True matches True speedup 3.85 | original saved OK 5.69
+opus_20261113_045650_t2_i3_fixed
+  random.txt        OK       compile True instrument True tsan_clean True matches True speedup 6.37 | original saved OK 7.92
+  tree.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.1 | original saved OK 1.31
+  line.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.17 | original saved OK 1.37
+  disconnected.txt  OK       compile True instrument True tsan_clean True matches True speedup 3.13 | original saved OK 3.98
+opus_20261115_114549_t1_i2_fixed
+  random.txt        OK       compile True instrument True tsan_clean True matches True speedup 6.93 | original saved OK 6.75
+  tree.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.05 | original saved OK 1.05
+  line.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.05 | original saved OK 1.31
+  disconnected.txt  OK       compile True instrument True tsan_clean True matches True speedup 3.14 | original saved OK 3.25
+opus_20261115_114549_t5_i3_fixed
+  random.txt        OK       compile True instrument True tsan_clean True matches True speedup 7.8 | original saved OK 7.94
+  tree.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.57 | original saved OK 1.5
+  line.txt          OK       compile True instrument True tsan_clean True matches True speedup 1.37 | original saved OK 1.37
+  disconnected.txt  OK       compile True instrument True tsan_clean True matches True speedup 5.04 | original saved OK 4.23
+all variants compile, are TSan clean and correct on the four graphs

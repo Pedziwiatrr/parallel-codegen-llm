@@ -1,0 +1,18 @@
+--- opus_20261115_114549_t1_i2.cpp
++++ opus_20261115_114549_t1_i2_fixed.cpp
+@@ -101,7 +101,6 @@
+     if (T <= 0) T = 4;
+     if (T > 16) T = 16;
+     std::vector<std::thread> pool;
+-    for (int i = 1; i < T; i++) pool.emplace_back(worker, i);
+ 
+     for (int i = 0; i < M; i++) {
+         int u, v;
+@@ -109,6 +108,7 @@
+         adj[u].push_back(v);
+         adj[v].push_back(u);
+     }
++    for (int i = 1; i < T; i++) pool.emplace_back(worker, i);
+ 
+     std::unique_ptr<std::atomic<int>[]> dist(new std::atomic<int>[N > 0 ? N : 1]);
+     for (int i = 0; i < N; i++) dist[i].store(-1, std::memory_order_relaxed);

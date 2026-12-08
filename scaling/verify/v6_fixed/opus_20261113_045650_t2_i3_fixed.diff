@@ -1,0 +1,18 @@
+--- opus_20261113_045650_t2_i3.cpp
++++ opus_20261113_045650_t2_i3_fixed.cpp
+@@ -133,7 +133,6 @@
+     g_T = T;
+ 
+     std::thread sp;
+-    if (T > 1) sp = std::thread(spawner);
+ 
+     for (int i = 0; i < M; i++) {
+         int u, v;
+@@ -141,6 +140,7 @@
+         adj[u].push_back(v);
+         adj[v].push_back(u);
+     }
++    if (T > 1) sp = std::thread(spawner);
+ 
+     g_adj = &adj;
+     if (T > 1) {
